@@ -40,8 +40,6 @@
 
 网页版也可以直接在浏览器打开：https://my-modules.peimingliang8.workers.dev/jm/index.html
 
-产品介绍页：https://my-modules.peimingliang8.workers.dev/jm/intro.html
-
 ## 版本历史
 
 见 [CHANGELOG.md](CHANGELOG.md)。
