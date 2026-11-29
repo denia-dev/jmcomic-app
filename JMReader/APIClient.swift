@@ -67,6 +67,35 @@ final class JMClient {
         return ChapterData(dict: obj)
     }
 
+    /// One page of an album's comments (`forum`, mode=manhua). Anonymous-readable.
+    func comments(albumId: String, page: Int, pageSizeHint: Int = 10) async throws -> JMCommentPage {
+        let data = try await request("forum", params: ["mode": "manhua", "aid": albumId, "page": "\(page)"])
+        guard let obj = data as? [String: Any] else { throw JMError.badResponse }
+        return try JMCommentPage(dict: obj, page: page, pageSizeHint: pageSizeHint)
+    }
+
+    /// Post a top-level comment; returns the server's confirmation message.
+    /// Deliberately single-shot on the best host (unlike postForm's serial
+    /// failover): if the response is lost the comment may already have
+    /// landed, and re-posting on the next host would duplicate it. The
+    /// caller keeps the draft on failure so the user retries by hand.
+    func sendComment(albumId: String, content: String) async throws -> String {
+        await bootstrapVersion()
+        guard let host = orderedHosts().first else { throw JMError.badResponse }
+        let data = try await postOnce(host: host, path: "comment",
+                                      fields: ["aid": albumId, "comment": content, "status": "undefined"])
+        if let dict = data as? [String: Any] {
+            let status = anyString(dict["status"]).lowercased()
+            var msg = anyString(dict["msg"])
+            if msg.isEmpty { msg = anyString(dict["message"]) }
+            if status.isEmpty || status == "ok" || status == "success" {
+                return msg.isEmpty ? "评论已发送" : msg
+            }
+            throw JMError.server(msg.isEmpty ? "服务器未确认发送结果，请刷新评论后确认" : msg)
+        }
+        return "评论已发送"
+    }
+
     func promote() async throws -> [PromoSection] {
         let data = try await request("promote", params: [:])
         guard let arr = data as? [Any] else { return [] }

@@ -1339,6 +1339,7 @@ struct DetailView: View {
                         }
                         readButton(d)
                         downloadButton(d)
+                        commentsEntry(d)
                         chapterList(d)
                         if !d.description.isEmpty {
                             Text(d.description).font(.subheadline).foregroundColor(.secondary)
@@ -1522,6 +1523,26 @@ struct DetailView: View {
             }
             .padding(.horizontal, 16).padding(.top, 10)
         }
+    }
+
+    /// Comment section entry; the comments themselves load only on entry
+    /// (no prefetch from the detail page).
+    private func commentsEntry(_ d: AlbumDetail) -> some View {
+        NavigationLink {
+            CommentsView(albumId: d.id)
+        } label: {
+            HStack {
+                Label("评论", systemImage: "text.bubble")
+                    .font(.headline).foregroundColor(accentPink)
+                Spacer()
+                Image(systemName: "chevron.right").font(.caption).foregroundColor(.secondary)
+            }
+            .padding(.horizontal, 14).padding(.vertical, 12)
+            .background(Color.white.opacity(0.08)).cornerRadius(12)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 16).padding(.top, 10)
     }
 
     @ViewBuilder
