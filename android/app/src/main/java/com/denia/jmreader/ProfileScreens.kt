@@ -20,7 +20,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -552,6 +554,7 @@ fun FavoritesSection(router: Router, account: AccountStore, library: LibraryStor
 fun DetailScreen(dest: DetailDest, router: Router, account: AccountStore, library: LibraryStore) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
     var detail by remember { mutableStateOf<JSONObject?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var fav by remember { mutableStateOf(library.isFavorite(dest.id)) }
@@ -603,8 +606,15 @@ fun DetailScreen(dest: DetailDest, router: Router, account: AccountStore, librar
                         Column {
                             Text(name, fontSize = 17.sp, fontWeight = FontWeight.Bold)
                             Spacer(Modifier.height(6.dp))
-                            Text("浏览 ${d.optString("total_views")} · 点赞 ${d.optString("likes")}", fontSize = 12.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text("ID ${dest.id}", fontSize = 12.sp, color = Pink,
+                                    modifier = Modifier.clickable {
+                                        clipboard.setText(AnnotatedString(dest.id))
+                                        toast = "已复制 ID ${dest.id}"
+                                    })
+                                Text(" · 浏览 ${d.optString("total_views")} · 点赞 ${d.optString("likes")}", fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
                             Text("章节 ${chapters.size}", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
@@ -688,6 +698,15 @@ fun DetailScreen(dest: DetailDest, router: Router, account: AccountStore, librar
                         }
                     }
                     toast?.let { Text(it, color = Pink, fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp)) }
+                    Spacer(Modifier.height(16.dp))
+                    IosCard(radius = 18.dp, modifier = Modifier.fillMaxWidth()) {
+                        Row(Modifier.fillMaxWidth().clickable { router.push(CommentsDest(dest.id, name)) }
+                            .padding(horizontal = 16.dp, vertical = 13.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text("评论", fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                            Spacer(Modifier.weight(1f))
+                            Text("›", fontSize = 18.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
                     if (showFolderPick) {
                         AlertDialog(
                             onDismissRequest = { showFolderPick = false },

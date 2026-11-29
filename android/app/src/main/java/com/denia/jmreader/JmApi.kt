@@ -249,6 +249,160 @@ object JmApi {
     suspend fun album(id: String): JSONObject = call("album", mapOf("id" to id))
     suspend fun chapter(id: String): JSONObject = call("chapter", mapOf("id" to id))
 
+    // ---------- comments (forum, mode=manhua) — ported from iOS v2.33 ----------
+
+    /** One flat album comment. The mobile API returns every comment flat
+     *  (parent_CID is "0" in practice — threaded replies only exist on the
+     *  website behind a captcha), so the list renders in server order. */
+    data class Comment(
+        val cid: String, val name: String, val contentHtml: String,
+        val addtime: String, val photo: String, val parentId: String,
+    ) {
+        val stableKey: String
+            get() = if (cid.isEmpty()) "$name\u0000$addtime\u0000$contentHtml" else cid
+        val text: String get() = cleanText(contentHtml)
+        val dateText: String get() = formatCommentDate(addtime)
+    }
+
+    data class CommentPage(
+        val comments: List<Comment>, val total: Int?, val pageSize: Int, val hasMore: Boolean,
+    )
+
+    private fun jstr(o: JSONObject, k: String): String {
+        val v = o.opt(k) ?: return ""
+        return when (v) {
+            JSONObject.NULL -> ""
+            is String -> v
+            else -> v.toString()
+        }
+    }
+
+    private fun parseComment(o: JSONObject): Comment {
+        val nick = jstr(o, "nickname")
+        val user = jstr(o, "username")
+        val parent = jstr(o, "parent_CID")
+        return Comment(
+            cid = jstr(o, "CID"),
+            name = if (nick.isNotEmpty()) nick else if (user.isNotEmpty()) user else "匿名用户",
+            contentHtml = jstr(o, "content"),
+            addtime = jstr(o, "addtime"),
+            photo = jstr(o, "photo"),
+            parentId = if (parent == "0") "" else parent,
+        )
+    }
+
+    /** One page of `forum` (`{list, total}`; page size learned from page 1,
+     *  `total` may be absent — both quirks verified against the live API). */
+    suspend fun commentsPage(aid: String, page: Int, pageSizeHint: Int = 10): CommentPage {
+        val d = call("forum", mapOf("mode" to "manhua", "aid" to aid, "page" to page.toString()))
+        val rows = d.optJSONArray("list") ?: throw ApiException("评论数据异常")
+        val parsed = mutableListOf<Comment>()
+        val seen = HashSet<String>()
+        for (i in 0 until rows.length()) {
+            val row = rows.optJSONObject(i) ?: continue
+            val c = parseComment(row)
+            if (seen.add(c.stableKey)) parsed.add(c)
+        }
+        val pageSize = if (page == 1 && rows.length() > 0) rows.length() else pageSizeHint
+        val total: Int? = if (d.has("total") && !d.isNull("total")) {
+            val t = d.optInt("total", -1); if (t >= 0) t else null
+        } else null
+        val hasMore = when {
+            rows.length() == 0 -> false
+            total != null -> page * pageSize < total
+            else -> rows.length() >= pageSize
+        }
+        return CommentPage(parsed, total, pageSize, hasMore)
+    }
+
+    /** Post a top-level comment; returns the server's confirmation message.
+     *  Deliberately single-shot (callForm is non-retryable): if the response
+     *  is lost the comment may already have landed, and re-posting would
+     *  duplicate it. The caller keeps the draft on failure. Field order and
+     *  the literal status=undefined match the verified web client. */
+    suspend fun sendComment(aid: String, content: String): String {
+        val form = LinkedHashMap<String, String>()
+        form["aid"] = aid
+        form["comment"] = content
+        form["status"] = "undefined"
+        val d = callForm("comment", form)
+        val status = jstr(d, "status").lowercase()
+        var msg = jstr(d, "msg")
+        if (msg.isEmpty()) msg = jstr(d, "message")
+        if (status.isEmpty() || status == "ok" || status == "success") {
+            return if (msg.isEmpty()) "评论已发送" else msg
+        }
+        throw ApiException(if (msg.isEmpty()) "服务器未确认发送结果，请刷新评论后确认" else msg)
+    }
+
+    fun avatarUrl(photo: String): String? {
+        if (photo.isEmpty() || photo == "null") return null
+        if (!photo.all { it.isLetterOrDigit() || it == '_' || it == '.' || it == '-' }) return null
+        return "https://$imgHost/media/users/$photo"
+    }
+
+    /** Plain-text body for display: images become [图片], markup stripped,
+     *  entities decoded. Mirrors the iOS cleaner step for step. */
+    fun cleanText(html: String): String {
+        var s = html
+        fun rep(pattern: String, with: String) {
+            s = s.replace(Regex(pattern, setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), with)
+        }
+        rep("<script\\b[^>]*>[\\s\\S]*?</script\\s*>", " ")
+        rep("<style\\b[^>]*>[\\s\\S]*?</style\\s*>", " ")
+        rep("<img\\b[^>]*>", "[图片]")
+        rep("<br\\b[^>]*>", "\n")
+        rep("</(p|div|li)\\s*>", "\n")
+        rep("<[^>]*>", "")
+        // Numeric entities first, &amp; last (via the named pass below).
+        s = decodeNumericEntities(s)
+        s = s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"")
+            .replace("&apos;", "'").replace("&nbsp;", " ").replace("&amp;", "&")
+        s = s.replace(Regex("[ \\t]+"), " ")
+        s = s.replace(Regex("\n{3,}"), "\n\n")
+        return s.trim()
+    }
+
+    private fun decodeNumericEntities(s: String): String {
+        var out = s
+        for ((pattern, radix) in listOf("&#x([0-9a-fA-F]{1,6});" to 16, "&#(\\d{1,7});" to 10)) {
+            val re = Regex(pattern, RegexOption.IGNORE_CASE)
+            out = re.replace(out) { m ->
+                val v = m.groupValues[1].toIntOrNull(radix) ?: return@replace m.value
+                if (v in 0..0x10FFFF && !(v in 0xD800..0xDFFF)) String(Character.toChars(v)) else m.value
+            }
+        }
+        return out
+    }
+
+    /** addtime is either unix seconds or a "Nov 29, 2026" date string —
+     *  the forum endpoint renders the latter. Normalize for display. */
+    fun formatCommentDate(addtime: String): String {
+        val ts = addtime.toLongOrNull()
+        if (ts != null && ts > 0) {
+            val date = java.util.Date(ts * 1000)
+            val cal = java.util.Calendar.getInstance()
+            val now = java.util.Calendar.getInstance()
+            cal.time = date
+            val fmt = when {
+                cal.get(java.util.Calendar.YEAR) == now.get(java.util.Calendar.YEAR) &&
+                    cal.get(java.util.Calendar.DAY_OF_YEAR) == now.get(java.util.Calendar.DAY_OF_YEAR) ->
+                    java.text.SimpleDateFormat("HH:mm", java.util.Locale.US)
+                cal.get(java.util.Calendar.YEAR) == now.get(java.util.Calendar.YEAR) ->
+                    java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.US)
+                else -> java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US)
+            }
+            val body = fmt.format(date)
+            return if (fmt.toPattern() == "HH:mm") "今天 $body" else body
+        }
+        return try {
+            val inF = java.text.SimpleDateFormat("MMM d, yyyy", java.util.Locale.US)
+            inF.isLenient = false
+            val parsed = inF.parse(addtime.trim()) ?: return ""
+            java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(parsed)
+        } catch (e: Exception) { "" }
+    }
+
     suspend fun login(username: String, password: String): JSONObject =
         callForm("login", mapOf("username" to username, "password" to password), retryable = true)
 

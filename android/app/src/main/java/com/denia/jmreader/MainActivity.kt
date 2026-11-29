@@ -150,6 +150,7 @@ fun JmApp(externalPdf: android.net.Uri? = null, onExternalPdfDone: () -> Unit = 
                 } else {
                     when (top) {
                         is DetailDest -> DetailScreen(top, router, account, library)
+                        is CommentsDest -> CommentsScreen(top, router, account)
                         is ReaderDest -> ReaderScreen(top, router)
                         is AuthorDest -> AuthorScreen(top, router)
                         is CategoryDest -> CategoryPage(top, router)
