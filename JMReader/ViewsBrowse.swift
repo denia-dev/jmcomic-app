@@ -1479,7 +1479,7 @@ struct DetailView: View {
     }
 
     private func metaLine(_ d: AlbumDetail) -> String {
-        var parts: [String] = []
+        var parts: [String] = ["ID \(d.id)"]
         if !d.totalViews.isEmpty { parts.append("浏览 \(d.totalViews)") }
         if !d.likes.isEmpty { parts.append("点赞 \(d.likes)") }
         if d.chapters.isEmpty { parts.append("共 \(d.totalPhotos) 页") }
