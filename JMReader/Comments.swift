@@ -23,20 +23,41 @@ struct JMComment: Identifiable {
     var text: String { Self.cleanText(contentHTML) }
 
     var dateText: String {
-        guard let ts = TimeInterval(addtime), ts > 0 else { return "" }
-        let date = Date(timeIntervalSince1970: ts)
-        let cal = Calendar.current
-        let f = DateFormatter()
-        if cal.isDateInToday(date) {
-            f.dateFormat = "HH:mm"
-            return "今天 " + f.string(from: date)
+        if let ts = TimeInterval(addtime), ts > 0 {
+            let date = Date(timeIntervalSince1970: ts)
+            let cal = Calendar.current
+            let f = DateFormatter()
+            if cal.isDateInToday(date) {
+                f.dateFormat = "HH:mm"
+                return "今天 " + f.string(from: date)
+            }
+            if cal.component(.year, from: date) == cal.component(.year, from: Date()) {
+                f.dateFormat = "MM-dd HH:mm"
+            } else {
+                f.dateFormat = "yyyy-MM-dd"
+            }
+            return f.string(from: date)
         }
-        if cal.component(.year, from: date) == cal.component(.year, from: Date()) {
-            f.dateFormat = "MM-dd HH:mm"
-        } else {
-            f.dateFormat = "yyyy-MM-dd"
+        // The forum endpoint renders addtime as a date string ("Nov 29, 2026"),
+        // not a unix timestamp — normalize it for display.
+        let inF = DateFormatter()
+        inF.locale = Locale(identifier: "en_US_POSIX")
+        inF.dateFormat = "MMM d, yyyy"
+        if let date = inF.date(from: addtime) {
+            let outF = DateFormatter()
+            outF.dateFormat = "yyyy-MM-dd"
+            return outF.string(from: date)
         }
-        return f.string(from: date)
+        return ""
+    }
+
+    init(cid: String, name: String, contentHTML: String, addtime: String, photo: String, parentId: String) {
+        self.cid = cid
+        self.name = name
+        self.contentHTML = contentHTML
+        self.addtime = addtime
+        self.photo = photo
+        self.parentId = parentId
     }
 
     init(dict d: [String: Any]) {
@@ -154,6 +175,33 @@ private struct CommentAvatar: View {
     }
 }
 
+/// The user's own posted comments, kept locally per album. JM accepts a
+/// comment (the official app shows it right away) but the mobile `forum`
+/// list this page reads does not pick new comments up promptly, so a
+/// successful post is echoed locally and merged into the list until the
+/// server list catches up and serves the same comment itself.
+enum OwnCommentStore {
+    private static func key(_ albumId: String) -> String { "ownComments.v1.\(albumId)" }
+
+    static func load(albumId: String) -> [JMComment] {
+        guard let arr = UserDefaults.standard.array(forKey: key(albumId)) as? [[String: String]] else { return [] }
+        return arr.map {
+            JMComment(cid: $0["cid"] ?? "", name: $0["name"] ?? "",
+                      contentHTML: $0["content"] ?? "", addtime: $0["addtime"] ?? "",
+                      photo: "", parentId: "")
+        }
+    }
+
+    static func add(albumId: String, _ comment: JMComment) {
+        var rows = load(albumId: albumId).map {
+            ["cid": $0.cid, "name": $0.name, "content": $0.contentHTML, "addtime": $0.addtime]
+        }
+        rows.insert(["cid": comment.cid, "name": comment.name,
+                     "content": comment.contentHTML, "addtime": comment.addtime], at: 0)
+        UserDefaults.standard.set(Array(rows.prefix(20)), forKey: key(albumId))
+    }
+}
+
 /// Per-album comment section: flat paginated list + top-level posting.
 /// Opened from the detail page; the first request fires only on entry.
 struct CommentsView: View {
@@ -172,7 +220,19 @@ struct CommentsView: View {
     @State private var sending = false
     @State private var notice: String?
     @State private var noticeIsError = false
+    @State private var echoes: [JMComment] = []
     @FocusState private var composerFocused: Bool
+
+    /// Own posts not yet served by the forum list, shown above it.
+    private var pendingEchoes: [JMComment] {
+        echoes.filter { e in
+            !comments.contains { $0.name == e.name && $0.text == e.text }
+        }
+    }
+    private var visibleComments: [JMComment] { pendingEchoes + comments }
+    private var displayTotal: Int? {
+        total.map { $0 + pendingEchoes.count }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -186,9 +246,12 @@ struct CommentsView: View {
             }
             composeBar
         }
-        .navigationTitle(total.map { "评论（\($0)）" } ?? "评论")
+        .navigationTitle(displayTotal.map { "评论（\($0)）" } ?? "评论")
         .navigationBarTitleDisplayMode(.inline)
-        .task { if !loadedOnce { await loadFirst() } }
+        .task {
+            if echoes.isEmpty { echoes = OwnCommentStore.load(albumId: albumId) }
+            if !loadedOnce { await loadFirst() }
+        }
     }
 
     @ViewBuilder
@@ -197,21 +260,21 @@ struct CommentsView: View {
             Spacer()
             ProgressView("加载中…")
             Spacer()
-        } else if firstFailed && comments.isEmpty {
+        } else if firstFailed && visibleComments.isEmpty {
             Spacer()
             VStack(spacing: 12) {
                 Text("评论加载失败").font(.headline)
                 Button("重试") { Task { await loadFirst() } }
             }
             Spacer()
-        } else if loadedOnce && comments.isEmpty {
+        } else if loadedOnce && visibleComments.isEmpty {
             Spacer()
             Text("暂无评论").foregroundColor(.secondary)
             Spacer()
         } else {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
-                    ForEach(comments) { c in
+                    ForEach(visibleComments) { c in
                         commentRow(c)
                             .onAppear {
                                 if c.stableKey == comments.last?.stableKey {
@@ -333,6 +396,16 @@ struct CommentsView: View {
         defer { sending = false }
         do {
             let msg = try await JMClient.shared.sendComment(albumId: albumId, content: text)
+            // Echo the post locally at once: JM files it (the official app
+            // shows it immediately) but the forum list lags behind, so
+            // without this the user cannot see their own comment here.
+            let echo = JMComment(cid: "local-\(Int(Date().timeIntervalSince1970))",
+                                 name: account.username ?? "我",
+                                 contentHTML: text,
+                                 addtime: "\(Int(Date().timeIntervalSince1970))",
+                                 photo: "", parentId: "")
+            OwnCommentStore.add(albumId: albumId, echo)
+            echoes.insert(echo, at: 0)
             draft = ""
             notice = msg
             noticeIsError = false

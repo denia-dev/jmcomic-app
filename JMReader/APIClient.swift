@@ -82,8 +82,8 @@ final class JMClient {
     func sendComment(albumId: String, content: String) async throws -> String {
         await bootstrapVersion()
         guard let host = orderedHosts().first else { throw JMError.badResponse }
-        let data = try await postOnce(host: host, path: "comment",
-                                      fields: ["aid": albumId, "comment": content, "status": "undefined"])
+        let data = try await postOnceURLEncoded(host: host, path: "comment",
+                                                fields: [("aid", albumId), ("comment", content), ("status", "undefined")])
         if let dict = data as? [String: Any] {
             let status = anyString(dict["status"]).lowercased()
             var msg = anyString(dict["msg"])
@@ -348,6 +348,37 @@ final class JMClient {
         req.httpBody = body
         let (data, resp) = try await session.data(for: req)
         return try decodeEnvelope(data: data, response: resp, token: token)
+    }
+
+    /// Single-shot POST with an application/x-www-form-urlencoded body,
+    /// fields in the given order — byte-for-byte the shape Venera's JM
+    /// source uses for `comment` (the multipart form used elsewhere in
+    /// this client is accepted by login/favorite but the comment
+    /// endpoint's filing appears to differ).
+    private func postOnceURLEncoded(host: String, path: String, fields: [(String, String)]) async throws -> Any {
+        var (req, token) = signedRequest(host: host, path: path, params: [:])
+        req.httpMethod = "POST"
+        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        let body = fields.map { "\(Self.formEncode($0.0))=\(Self.formEncode($0.1))" }
+            .joined(separator: "&")
+        req.httpBody = body.data(using: .utf8)
+        let (data, resp) = try await session.data(for: req)
+        return try decodeEnvelope(data: data, response: resp, token: token)
+    }
+
+    /// encodeURIComponent-compatible percent encoding (unreserved set
+    /// A-Z a-z 0-9 - _ . ! ~ * ' ( )), UTF-8 based.
+    private static func formEncode(_ s: String) -> String {
+        let allowed = Set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.!~*'()".utf8)
+        var out = ""
+        for byte in s.utf8 {
+            if allowed.contains(byte) {
+                out.append(Character(Unicode.Scalar(byte)))
+            } else {
+                out += String(format: "%%%02X", byte)
+            }
+        }
+        return out
     }
 
     private func decodeEnvelope(data: Data, response: URLResponse, token: String) throws -> Any {
