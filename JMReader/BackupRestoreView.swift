@@ -12,7 +12,6 @@ struct BackupRestoreView: View {
     @EnvironmentObject var appState: AppState
     @EnvironmentObject var library: LibraryStore
     @EnvironmentObject var history: SearchHistory
-    @EnvironmentObject var browseHistory: BrowseHistoryStore
     @EnvironmentObject var blockStore: BlockTagStore
     @EnvironmentObject var readingStats: ReadingStatsStore
     @EnvironmentObject var localBooks: LocalBookStore
@@ -42,7 +41,7 @@ struct BackupRestoreView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, 4)
                 }
-                Text("备份包含本地收藏、阅读进度、观看与浏览历史、搜索历史、屏蔽名单、阅读统计、设置与线路、本地书籍的阅读位置。不包含账号登录信息、书籍文件和已下载的图片。")
+                Text("备份包含本地收藏、阅读进度、观看历史、搜索历史、屏蔽名单、阅读统计、设置与线路、本地书籍的阅读位置。不包含账号登录信息、书籍文件和已下载的图片。")
                     .font(.caption).foregroundColor(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 4)
@@ -164,7 +163,7 @@ struct BackupRestoreView: View {
     private func exportToFile() {
         do {
             let backup = UserDataBackup.collect(library: library, history: history,
-                                                 browseHistory: browseHistory, blockStore: blockStore,
+                                                 blockStore: blockStore,
                                                  readingStats: readingStats, localBooks: localBooks,
                                                  appState: appState)
             let data = try UserDataBackup.encode(backup)
@@ -207,7 +206,7 @@ struct BackupRestoreView: View {
         defer { busy = false }
         do {
             let backup = UserDataBackup.collect(library: library, history: history,
-                                                 browseHistory: browseHistory, blockStore: blockStore,
+                                                 blockStore: blockStore,
                                                  readingStats: readingStats, localBooks: localBooks,
                                                  appState: appState)
             let data = try UserDataBackup.encode(backup)
@@ -240,7 +239,7 @@ struct BackupRestoreView: View {
 
     private func applyBackup(_ b: UserBackupFile) {
         UserDataBackup.apply(b, library: library, history: history,
-                             browseHistory: browseHistory, blockStore: blockStore,
+                             blockStore: blockStore,
                              readingStats: readingStats, localBooks: localBooks,
                              appState: appState)
         setStatus("已恢复备份，收藏、进度与设置已更新")
@@ -251,7 +250,7 @@ struct BackupRestoreView: View {
         f.dateStyle = .medium
         f.timeStyle = .short
         let when = b.createdAt > 0 ? f.string(from: Date(timeIntervalSince1970: b.createdAt)) : "未知时间"
-        return "备份时间：\(when)\n收藏 \(b.favorites.count) 本 · 阅读进度 \(b.progress.count) 条 · 浏览历史 \(b.browseHistory.count) 条\n收藏取并集、进度取较新的一份，其余数据按备份覆盖。"
+        return "备份时间：\(when)\n收藏 \(b.favorites.count) 本 · 阅读进度 \(b.progress.count) 条\n收藏取并集、进度取较新的一份，其余数据按备份覆盖。"
     }
 
     private func setStatus(_ s: String) {

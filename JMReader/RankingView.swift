@@ -54,7 +54,11 @@ struct RankingView: View {
                         }
                         if loading && !items.isEmpty { ProgressView().padding() }
                         if !loading && items.isEmpty {
-                            Text("暂时没内容").foregroundColor(.secondary).padding(.top, 40)
+                            VStack(spacing: 12) {
+                                Text("暂时没内容").foregroundColor(.secondary)
+                                Button("重试") { Task { await reload() } }
+                            }
+                            .padding(.top, 40)
                         }
                     }
                     .padding(.bottom, 12)

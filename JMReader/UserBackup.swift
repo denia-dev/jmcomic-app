@@ -6,7 +6,7 @@ import Foundation
 /// or points the app at their own WebDAV server.
 ///
 /// The file carries LOCAL data only: local favorites + dates, reading
-/// progress, browse/search history, blocklists, reading stats, app
+/// progress, search history, blocklists, reading stats, app
 /// settings + line choices, and local-book reading positions. It never
 /// contains the account credentials (Keychain), book files, or
 /// downloaded chapter images.
@@ -17,7 +17,6 @@ struct UserBackupFile: Codable {
     var favorites: [Comic] = []
     var favDates: [String: Double] = [:]
     var progress: [String: LibraryStore.ProgressEntry] = [:]
-    var browseHistory: [BrowseHistoryStore.Entry] = []
     var searchHistory: [String] = []
     var blockedTags: [String] = []
     var blockedAuthors: [String] = []
@@ -66,7 +65,7 @@ enum BackupError: Error, LocalizedError {
 @MainActor
 enum UserDataBackup {
     static func collect(library: LibraryStore, history: SearchHistory,
-                        browseHistory: BrowseHistoryStore, blockStore: BlockTagStore,
+                        blockStore: BlockTagStore,
                         readingStats: ReadingStatsStore, localBooks: LocalBookStore,
                         appState: AppState) -> UserBackupFile {
         let d = UserDefaults.standard
@@ -89,7 +88,6 @@ enum UserDataBackup {
         b.favorites = library.favorites
         b.favDates = library.favDates
         b.progress = library.progress
-        b.browseHistory = browseHistory.entries
         b.searchHistory = history.items
         b.blockedTags = blockStore.blockedTags
         b.blockedAuthors = blockStore.blockedAuthors
@@ -114,15 +112,14 @@ enum UserDataBackup {
     }
 
     /// Restore semantics: favorites union (newer date wins), progress
-    /// keeps the newer entry per album, browse history merges by recency,
-    /// local-book positions merge by timestamp; search history,
-    /// blocklists, reading stats and settings are overwritten.
+    /// keeps the newer entry per album, local-book positions merge by
+    /// timestamp; search history, blocklists, reading stats and settings
+    /// are overwritten.
     static func apply(_ b: UserBackupFile, library: LibraryStore, history: SearchHistory,
-                      browseHistory: BrowseHistoryStore, blockStore: BlockTagStore,
+                      blockStore: BlockTagStore,
                       readingStats: ReadingStatsStore, localBooks: LocalBookStore,
                       appState: AppState) {
         library.restoreFromBackup(favorites: b.favorites, favDates: b.favDates, progress: b.progress)
-        browseHistory.restoreMerged(b.browseHistory)
         history.restore(b.searchHistory)
         blockStore.restoreBlocked(tags: b.blockedTags, authors: b.blockedAuthors)
         readingStats.restoreFromBackup(b.readingStats)

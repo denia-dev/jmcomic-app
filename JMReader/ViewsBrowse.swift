@@ -977,7 +977,6 @@ struct FavoritesView: View {
     @EnvironmentObject var account: AccountStore
     @EnvironmentObject var blockStore: BlockTagStore
     @EnvironmentObject var downloads: DownloadManager
-    @EnvironmentObject var browseHistory: BrowseHistoryStore
     @State private var showLogin = false
     @State private var selecting = false
     @State private var selectedIds: Set<String> = []
@@ -1002,7 +1001,6 @@ struct FavoritesView: View {
                     CheckinCard()
                     ReadingStatsCard()
                     historyEntry
-                    browseHistoryEntry
                     favControls
                     if account.isLoggedIn {
                         folderChips
@@ -1096,29 +1094,6 @@ struct FavoritesView: View {
                 Spacer()
                 if !library.progress.isEmpty {
                     Text("\(library.progress.count) 本")
-                        .font(.subheadline).foregroundColor(.secondary)
-                }
-                Image(systemName: "chevron.right")
-                    .font(.caption).foregroundColor(.secondary)
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-    }
-
-    private var browseHistoryEntry: some View {
-        NavigationLink {
-            BrowseHistoryView()
-        } label: {
-            HStack(spacing: 10) {
-                Image(systemName: "eye")
-                    .foregroundColor(accentPink)
-                Text("浏览历史").foregroundColor(.primary)
-                Spacer()
-                if !browseHistory.entries.isEmpty {
-                    Text("\(browseHistory.entries.count) 本")
                         .font(.subheadline).foregroundColor(.secondary)
                 }
                 Image(systemName: "chevron.right")
@@ -1319,7 +1294,6 @@ struct DetailView: View {
     @EnvironmentObject var account: AccountStore
     @EnvironmentObject var downloads: DownloadManager
     @EnvironmentObject var blockStore: BlockTagStore
-    @EnvironmentObject var browseHistory: BrowseHistoryStore
     @Environment(\.dismiss) private var dismiss
     @State private var detail: AlbumDetail?
     @State private var loadFailed = false
@@ -1643,7 +1617,6 @@ struct DetailView: View {
                 return first
             }
             detail = d
-            browseHistory.record(Comic(id: d.id, name: d.name, author: d.authors.first ?? ""))
             blockStore.remember(albumId: d.id, tags: d.tags, authors: d.authors)
             cloudFav = d.isFavorite
             if d.isFavorite { account.clearRemovedFav(d.id) }
@@ -2590,97 +2563,6 @@ struct HistoryView: View {
                 if let d = try? await JMClient.shared.album(id: item.albumId) {
                     library.backfillProgressName(albumId: item.albumId, name: d.name)
                 }
-            }
-        }
-    }
-}
-
-
-// MARK: - 浏览历史（数据来自 BrowseHistoryStore：打开详情页即记录，只存本机）
-struct BrowseHistoryView: View {
-    @EnvironmentObject var browseHistory: BrowseHistoryStore
-    @EnvironmentObject var library: LibraryStore
-    @State private var query = ""
-    @State private var showClearConfirm = false
-
-    private var shown: [BrowseHistoryStore.Entry] {
-        browseHistory.entries.filter {
-            query.isEmpty
-                || $0.comic.name.localizedCaseInsensitiveContains(query)
-                || $0.comic.author.localizedCaseInsensitiveContains(query)
-        }
-    }
-
-    private func relTime(_ ts: Double) -> String {
-        let f = RelativeDateTimeFormatter()
-        f.unitsStyle = .short
-        return f.localizedString(for: Date(timeIntervalSince1970: ts), relativeTo: Date())
-    }
-
-    var body: some View {
-        List {
-            ForEach(shown) { item in
-                NavigationLink {
-                    DetailView(albumId: item.comic.id)
-                } label: {
-                    HStack(spacing: 12) {
-                        RemoteImage(path: ImagePipe.coverPath(albumId: item.comic.id), targetWidth: 200)
-                            .frame(width: 46, height: 61)
-                            .clipped()
-                            .cornerRadius(6)
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(item.comic.name.isEmpty ? "未知标题" : item.comic.name)
-                                .font(.subheadline).fontWeight(.semibold)
-                                .lineLimit(1)
-                            if let p = library.progressFor(albumId: item.comic.id) {
-                                Text("\(p.chapterName.isEmpty ? "单话" : p.chapterName) · 看到第 \(p.page + 1) 页")
-                                    .font(.caption).foregroundColor(accentPink)
-                                    .lineLimit(1)
-                            } else if !item.comic.author.isEmpty {
-                                Text(item.comic.author)
-                                    .font(.caption).foregroundColor(.secondary)
-                                    .lineLimit(1)
-                            }
-                            Text(relTime(item.viewedAt))
-                                .font(.caption2).foregroundColor(.secondary)
-                        }
-                    }
-                    .padding(.vertical, 2)
-                }
-                .swipeActions(edge: .trailing) {
-                    Button(role: .destructive) {
-                        browseHistory.remove(id: item.comic.id)
-                    } label: {
-                        Label("删除", systemImage: "trash")
-                    }
-                }
-            }
-        }
-        .navigationTitle("浏览历史")
-        .navigationBarTitleDisplayMode(.inline)
-        .searchable(text: $query, prompt: "搜标题/作者")
-        .toolbar {
-            if !browseHistory.entries.isEmpty {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("清空") { showClearConfirm = true }
-                }
-            }
-        }
-        .confirmationDialog("清空全部浏览历史？", isPresented: $showClearConfirm, titleVisibility: .visible) {
-            Button("清空", role: .destructive) { browseHistory.clear() }
-            Button("取消", role: .cancel) {}
-        }
-        .overlay {
-            if browseHistory.entries.isEmpty {
-                VStack(spacing: 10) {
-                    Image(systemName: "eye")
-                        .font(.largeTitle).foregroundColor(.secondary)
-                    Text("还没有浏览记录").foregroundColor(.secondary)
-                    Text("打开过的漫画详情会自动出现在这里")
-                        .font(.caption).foregroundColor(.secondary)
-                }
-            } else if shown.isEmpty {
-                Text("没有匹配的记录").foregroundColor(.secondary)
             }
         }
     }

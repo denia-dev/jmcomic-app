@@ -181,9 +181,32 @@ final class JMClient {
     /// List items carry no view/like counts; the board fills those in
     /// from album details.
     func ranking(period: RankingPeriod, page: Int) async throws -> (total: Int, items: [Comic]) {
-        let data = try await request("categories/filter",
-                                     params: ["c": "", "o": period.orderParam,
-                                              "page": "\(page)", "order": ""])
+        let params = ["c": "", "o": period.orderParam,
+                      "page": "\(page)", "order": ""]
+        let data = try await request("categories/filter", params: params)
+        let first = Self.rankingPage(data)
+        if !first.items.isEmpty { return first }
+        // Same edge behaviour as chapter: the winning line can answer
+        // 200 with an empty content list, which the board would take
+        // for a genuinely empty ranking (day board, first entry). Walk
+        // the pool serially and take the first line that returns a
+        // non-empty page, pinning it as preferred; only when every
+        // line agrees the page is empty is the empty result believed.
+        var tried = Set<String>()
+        for host in orderedHosts() {
+            guard tried.insert(host).inserted else { continue }
+            guard let raw = try? await getOnce(host: host, path: "categories/filter",
+                                               params: params) else { continue }
+            let candidate = Self.rankingPage(raw)
+            if !candidate.items.isEmpty {
+                preferredHost = host
+                return candidate
+            }
+        }
+        return first
+    }
+
+    private static func rankingPage(_ data: Any) -> (total: Int, items: [Comic]) {
         guard let obj = data as? [String: Any] else { return (0, []) }
         return (anyInt(obj["total"]), Self.comicList(obj))
     }
