@@ -587,7 +587,15 @@ final class AccountStore: ObservableObject {
         guard let res = try? await JMClient.shared.favorites(page: 1) else { return }
         noteFolders(res.folders)
         if res.total == cloudTotal && res.items.first?.id == cloudFavorites.first?.id {
-            return // cache is fresh
+            if cloudFavorites.count >= cloudTotal {
+                cloudAllFetched = true
+                return // cache is fresh
+            }
+            // Total and head match but the list itself is short: an
+            // earlier load was holed by shifting host snapshots and
+            // declared itself complete. Heal with union passes.
+            await loadAllCloud()
+            return
         }
         if res.total < cloudFavorites.count {
             cloudFavorites = []; cloudPage = 0; cloudTotal = 0; cloudPageSize = 0; cloudAllFetched = false
@@ -620,13 +628,32 @@ final class AccountStore: ObservableObject {
         }
     }
 
+    private var lastHoleRepairAt: TimeInterval = 0
+
+    /// Re-run the union loader when the cached list is short of the
+    /// server total, at most once a minute — a total that counts items
+    /// this folder can never see must not spin the loader.
+    private func repairCloudHoles() async {
+        let now = Date().timeIntervalSince1970
+        guard now - lastHoleRepairAt > 60 else { return }
+        lastHoleRepairAt = now
+        await loadAllCloud()
+    }
+
     func loadCloudPage() async {
         guard !cloudLoading, isLoggedIn else { return }
         if cloudFolderId != "0" { await loadFolderPage(); return }
         if !cloudFavorites.isEmpty && cloudFullyLoaded { return }
         if cloudPageSize > 0, cloudTotal > 0,
            cloudPage >= Int(ceil(Double(cloudTotal) / Double(cloudPageSize))) {
-            cloudAllFetched = true
+            // Pages attempted is NOT completeness: shifting host
+            // snapshots can leave holes between pages. Only the
+            // unique count vs the server total proves the list whole.
+            if cloudFavorites.count >= cloudTotal {
+                cloudAllFetched = true
+            } else {
+                await repairCloudHoles()
+            }
             return
         }
         cloudLoading = true
@@ -647,13 +674,25 @@ final class AccountStore: ObservableObject {
     /// Load every remaining page CONCURRENTLY (sequential paging was the slow part).
     func loadAllCloud() async {
         if cloudFolderId != "0" {
-            // Non-default folders: page through everything sequentially.
-            var guardPages = 0
-            while !displayedCloudFullyLoaded, guardPages < 80 {
+            // Non-default folders: page through everything, then pass
+            // again from page 1 while the count is short of the total —
+            // the same shifting-snapshot holes as the default folder,
+            // and loadFolderPage already unions by id.
+            let fid = cloudFolderId
+            var passes = 0
+            while passes < 3 {
+                passes += 1
                 let before = displayedCloud.count
-                await loadFolderPage()
-                guardPages += 1
-                if displayedCloud.count == before { break }
+                var guardPages = 0
+                while !displayedCloudFullyLoaded, guardPages < 200 {
+                    let b = displayedCloud.count
+                    await loadFolderPage()
+                    guardPages += 1
+                    if displayedCloud.count == b { break }
+                }
+                if displayedCloudFullyLoaded { break }
+                if displayedCloud.count <= before { break }
+                folderPages[fid] = 0
             }
             return
         }
@@ -665,38 +704,18 @@ final class AccountStore: ObservableObject {
         if cloudFavorites.isEmpty { await loadCloudPage() }
         guard isLoggedIn, cloudTotal > 0, cloudPageSize > 0 else { return }
         let totalPages = Int(ceil(Double(cloudTotal) / Double(cloudPageSize)))
-        let startPage = cloudPage + 1
-        // CRASH FIX (build 42; crash logs 2026-11-05, EXC_BREAKPOINT in
-        // loadAllCloud): duplicates filtered during merging can keep the
-        // count below the server total, so this was re-entered with
-        // cloudPage >= totalPages and (cloudPage + 1)...totalPages was an
-        // invalid range that trapped — and the persisted oldest-first
-        // sort re-triggered it on every profile visit. All pages fetched
-        // IS complete; say so and stop.
-        if startPage > totalPages || cloudFullyLoaded {
-            cloudAllFetched = true
-            return
-        }
-        let remaining = Array(startPage...totalPages)
-        // Fetch in waves of 8 pages: firing all ~54 remaining pages at
-        // once bursts the network stack and the decrypt queue, and the
-        // stall that follows lands right on the profile page.
-        var fetched: [Int: [Comic]] = [:]
-        for waveStart in stride(from: 0, to: remaining.count, by: 8) {
-            let wave = Array(remaining[waveStart..<min(waveStart + 8, remaining.count)])
-            let waveResult = await withTaskGroup(of: (Int, [Comic]).self, returning: [Int: [Comic]].self) { group in
-                for p in wave {
-                    group.addTask {
-                        let r = try? await JMClient.shared.favorites(page: p)
-                        return (p, r?.items ?? [])
-                    }
-                }
-                var out: [Int: [Comic]] = [:]
-                for await (p, items) in group { out[p] = items }
-                return out
-            }
-            fetched.merge(waveResult) { _, new in new }
-        }
+        // Completeness is unique items vs the server total — NEVER
+        // pages attempted. (The build-42 crash fix made "all pages
+        // fetched" mean complete; that was crash-safe but lossy.) The
+        // favorites hosts serve shifting snapshots for hours, so one
+        // pass over the pages skips whatever fell between two
+        // snapshots, and a failed page used to merge as an empty one.
+        // The holed list was then marked complete and persisted —
+        // a 1125-total account showing far fewer in the shelf while
+        // the official app showed them all (2026-12-05 report).
+        // Union passes over the pages until the count reaches the
+        // total or a pass adds nothing new; each pass gaps different
+        // items, so the union converges on the full set.
         // Merge into a LOCAL array and publish ONCE. Appending item-by-item
         // fired objectWillChange per comic (~1000 publishes for a big
         // account), each re-rendering the whole favorites grid on the main
@@ -704,16 +723,61 @@ final class AccountStore: ObservableObject {
         // killed the app (0x8BADF00D, crash log 2026-11-03).
         var merged = cloudFavorites
         var seen = Set(merged.map(\.id))
-        for p in remaining {
-            for item in fetched[p] ?? [] where !seen.contains(item.id) && !isRemovedFav(item.id) {
-                seen.insert(item.id)
-                merged.append(item)
+        var complete = merged.count >= cloudTotal
+        var pass = 0
+        while !complete, pass < 4 {
+            pass += 1
+            let pages: [Int]
+            if pass == 1, cloudPage > 0, cloudPage < totalPages {
+                pages = Array((cloudPage + 1)...totalPages)
+            } else {
+                pages = Array(1...totalPages)
             }
+            if pages.isEmpty { break }
+            let before = merged.count
+            let fetched = await fetchFavoritePages(pages)
+            for p in pages {
+                for item in fetched[p] ?? [] where !seen.contains(item.id) && !isRemovedFav(item.id) {
+                    seen.insert(item.id)
+                    merged.append(item)
+                }
+            }
+            if merged.count >= cloudTotal { complete = true; break }
+            if merged.count == before { break } // full pass added nothing: stop
         }
         if merged.count != cloudFavorites.count { cloudFavorites = merged }
         cloudPage = totalPages
-        cloudAllFetched = true
+        cloudAllFetched = complete
         persistCloudSnapshot()
+    }
+
+    /// Fetch a set of default-folder favorites pages in waves of 8
+    /// (firing all ~54 pages at once bursts the network stack and the
+    /// decrypt queue, and the stall lands right on the profile page).
+    /// A page whose request fails is retried once; a page that still
+    /// fails is ABSENT from the result — never present-but-empty — so
+    /// a hole is distinguishable from a genuinely empty page.
+    private func fetchFavoritePages(_ pages: [Int]) async -> [Int: [Comic]] {
+        var out: [Int: [Comic]] = [:]
+        for waveStart in stride(from: 0, to: pages.count, by: 8) {
+            let wave = Array(pages[waveStart..<min(waveStart + 8, pages.count)])
+            let waveResult = await withTaskGroup(of: (Int, [Comic]?).self, returning: [Int: [Comic]?].self) { group in
+                for p in wave {
+                    group.addTask {
+                        if let r = try? await JMClient.shared.favorites(page: p) {
+                            return (p, r.items)
+                        }
+                        let r2 = try? await JMClient.shared.favorites(page: p)
+                        return (p, r2?.items)
+                    }
+                }
+                var o: [Int: [Comic]?] = [:]
+                for await (p, items) in group { o[p] = items }
+                return o
+            }
+            for (p, items) in waveResult { if let items { out[p] = items } }
+        }
+        return out
     }
 
     func signOut() {
