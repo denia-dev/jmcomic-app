@@ -227,44 +227,6 @@ object JmApi {
     suspend fun categoryFilter(slug: String, page: Int): List<Album> =
         parseAlbums(call("categories/filter", mapOf("c" to slug, "o" to "new", "page" to page.toString())).optJSONArray("content"))
 
-    data class RankingPage(val total: Int, val items: List<Album>)
-
-    /** One signed GET pinned to a single host (no bootstrap, no rotation) —
-     *  the ranking fallback walks the pool with this. */
-    private suspend fun callOnHost(path: String, params: Map<String, String>, host: String): JSONObject =
-        request("GET", path, params, null, skipBootstrap = true, host = host)
-
-    /** Ranking board for one period. Verified live 2026-12-04 (iOS build 87):
-     *  the time window is encoded in the `o` parameter of categories/filter
-     *  (mv_t / mv_w / mv_m, most-viewed within the window) with an
-     *  all-category `c=""`. The separate `t` parameter is ignored by the
-     *  server. List items carry no view/like counts; the board fills those
-     *  in from album details. */
-    suspend fun ranking(orderParam: String, page: Int): RankingPage {
-        val params = mapOf("c" to "", "o" to orderParam, "page" to page.toString(), "order" to "")
-        val d = call("categories/filter", params)
-        val first = RankingPage(d.optInt("total"), parseAlbums(d.optJSONArray("content")))
-        if (first.items.isNotEmpty()) return first
-        // Same edge behaviour as the iOS chapter fallback: the winning line
-        // can answer 200 with an empty content list, which the board would
-        // take for a genuinely empty ranking (day board, first entry). Walk
-        // the pool serially and take the first line that returns a non-empty
-        // page, pinning it as preferred; only when every line agrees the
-        // page is empty is the empty result believed.
-        val tried = HashSet<String>()
-        for (host in Lines.orderedApiHosts()) {
-            if (!tried.add(host)) continue
-            val raw = try { callOnHost("categories/filter", params, host) } catch (e: Exception) { continue }
-            val candidate = RankingPage(raw.optInt("total"), parseAlbums(raw.optJSONArray("content")))
-            if (candidate.items.isNotEmpty()) {
-                Lines.preferredApi = host
-                apiHost = host
-                return candidate
-            }
-        }
-        return first
-    }
-
     suspend fun randomRecommend(): List<Album> = parseAlbums(callArray("random_recommend"))
 
     /** The server's random_recommend returns the same ~30 newest albums
@@ -596,7 +558,6 @@ object JmApi {
         val tags: List<String>,
         val totalViews: String,
         val likes: String,
-        val categoryTitle: String = "",
     )
 
     fun parseAlbums(arr: JSONArray?): List<Album> {
@@ -619,7 +580,6 @@ object JmApi {
                 tags = tags,
                 totalViews = o.optString("total_views"),
                 likes = o.optString("likes"),
-                categoryTitle = o.optJSONObject("category")?.optString("title") ?: "",
             ))
         }
         return out

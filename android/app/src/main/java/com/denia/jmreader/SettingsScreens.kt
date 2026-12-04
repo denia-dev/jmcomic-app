@@ -54,14 +54,6 @@ fun SettingsScreen(router: Router, account: AccountStore) {
                 }
             }
             Spacer(Modifier.height(10.dp))
-            IosCard(radius = 16.dp, onClick = { router.push(BackupDest) }, modifier = Modifier.fillMaxWidth()) {
-                Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text("备份与恢复", fontSize = 16.sp)
-                    Spacer(Modifier.weight(1f))
-                    Text(" ›", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-            }
-            Spacer(Modifier.height(10.dp))
             IosCard(radius = 16.dp, onClick = { router.push(BlockedTagsDest) }, modifier = Modifier.fillMaxWidth()) {
                 Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text("屏蔽标签与作者", fontSize = 16.sp)
