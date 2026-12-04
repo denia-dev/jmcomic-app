@@ -161,6 +161,7 @@ fun JmApp(externalPdf: android.net.Uri? = null, onExternalPdfDone: () -> Unit = 
                         StorageDest -> StorageScreen(router)
                         SettingsDest -> SettingsScreen(router, account)
                         LinesDest -> LinesScreen(router)
+                        BackupDest -> BackupScreen(router, library, history)
                     }
                 }
             }

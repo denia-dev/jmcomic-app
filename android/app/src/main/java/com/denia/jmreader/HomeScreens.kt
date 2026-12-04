@@ -113,7 +113,7 @@ fun HomeScreen(router: Router, goProfile: () -> Unit, goSearch: () -> Unit = {})
     var categories by remember { mutableStateOf<List<JmApi.Category>>(emptyList()) }
     LaunchedEffect(Unit) { try { categories = JmApi.categories() } catch (e: Exception) {} }
     val channels = remember(categories) {
-        listOf(Channel("推荐", null), Channel("最新", "latest"), Channel("随机", "random")) +
+        listOf(Channel("推荐", null), Channel("最新", "latest"), Channel("随机", "random"), Channel("排行榜", "ranking")) +
             categories.filter { it.slug.isNotEmpty() }.map { Channel(it.name, it.slug) }
     }
     var selected by remember { mutableIntStateOf(0) }
@@ -157,6 +157,7 @@ fun HomeScreen(router: Router, goProfile: () -> Unit, goSearch: () -> Unit = {})
             ch.slug == null -> RecommendContent(router)
             ch.slug == "latest" -> PagedGrid(loader = { p -> JmApi.latest(p) }, router = router, key = "latest")
             ch.slug == "random" -> PagedGrid(loader = { p -> if (p == 1) JmApi.randomPool() else emptyList() }, router = router, key = "random")
+            ch.slug == "ranking" -> RankingContent(router)
             else -> PagedGrid(loader = { p -> JmApi.categoryFilter(ch.slug, p) }, router = router, key = "cat-${ch.slug}")
         }
     }

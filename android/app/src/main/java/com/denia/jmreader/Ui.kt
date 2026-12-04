@@ -96,6 +96,7 @@ object BlockedTagsDest : Dest
 object StorageDest : Dest
 object SettingsDest : Dest
 object LinesDest : Dest
+object BackupDest : Dest
 
 class Router {
     val stack = mutableStateListOf<Dest>()

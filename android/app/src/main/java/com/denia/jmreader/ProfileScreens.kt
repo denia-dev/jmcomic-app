@@ -765,6 +765,16 @@ fun DetailScreen(dest: DetailDest, router: Router, account: AccountStore, librar
                             }
                         }
                     }
+                    // Description sits below the chapter list, as on iOS;
+                    // an empty description takes no space at all.
+                    val description = d.optString("description").trim()
+                    if (description.isNotEmpty()) {
+                        Spacer(Modifier.height(18.dp))
+                        Text("简介", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                        Spacer(Modifier.height(8.dp))
+                        Text(description, fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                 }
             }
         }

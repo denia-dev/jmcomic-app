@@ -89,6 +89,29 @@ object LocalBooks {
     fun recordProgress(bookId: String, position: Int) {
         progress[bookId] = position to System.currentTimeMillis()
         progressTick++
+        persistProgress()
+    }
+
+    /** Raw progress map (bookId -> position to timestamp-millis) for the
+     *  user backup export. */
+    fun backupProgress(): Map<String, Pair<Int, Long>> = HashMap(progress)
+
+    /** Backup restore (iOS semantics): merge by timestamp — an incoming
+     *  position only replaces the local one when it is newer. */
+    fun restoreProgressMerged(incoming: Map<String, Pair<Int, Long>>) {
+        var changed = false
+        for ((id, e) in incoming) {
+            val cur = progress[id]
+            if (cur != null && e.second < cur.second) continue
+            if (cur != e) { progress[id] = e; changed = true }
+        }
+        if (changed) {
+            progressTick++
+            persistProgress()
+        }
+    }
+
+    private fun persistProgress() {
         val obj = JSONObject()
         for ((k, v) in progress) obj.put(k, JSONArray().put(v.first).put(v.second))
         appCtx?.getSharedPreferences("jm.localbooks", Context.MODE_PRIVATE)

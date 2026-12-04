@@ -43,6 +43,24 @@ class LibraryStore(context: Context) {
         save(localFavorites().filter { it.id != id })
     }
 
+    /** Raw favorite timestamps (millis) for the user backup export. */
+    fun favDatesSnapshot(): Map<String, Long> = favDates()
+
+    /** Backup restore (iOS semantics): favorites union — an album present
+     *  in both keeps the copy with the newer favorite date. */
+    fun restoreFromBackup(favs: List<JmApi.Album>, datesMs: Map<String, Long>) {
+        val merged = LinkedHashMap<String, Pair<JmApi.Album, Long>>()
+        for (a in localFavorites()) merged[a.id] = a to (favDates()[a.id] ?: 0L)
+        for (a in favs) {
+            val d = datesMs[a.id] ?: 0L
+            val cur = merged[a.id]
+            if (cur == null || d > cur.second) merged[a.id] = a to d
+        }
+        save(merged.values.map { it.first })
+        val dates = merged.mapValues { it.value.second }
+        prefs.edit().putString("favdates", JSONObject(dates as Map<*, *>).toString()).apply()
+    }
+
     private fun save(list: List<JmApi.Album>) {
         val arr = JSONArray()
         for (a in list) {
@@ -145,6 +163,13 @@ class HistoryStore(context: Context) {
         prefs.edit().putString("queries", arr.toString()).apply()
     }
     fun clear() { prefs.edit().remove("queries").apply() }
+
+    /** Backup restore (iOS semantics): search history is overwritten. */
+    fun restore(list: List<String>) {
+        val clean = list.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        val arr = JSONArray(); clean.forEach { arr.put(it) }
+        prefs.edit().putString("queries", arr.toString()).apply()
+    }
 }
 
 /** Albums unfavorited in-app, remembered for 7 days. The favorites hosts
@@ -251,6 +276,17 @@ object BlockTags {
         blockedAuthors = blockedAuthors - name
         revision++
         prefs?.edit()?.putString("authors", JSONArray(blockedAuthors).toString())?.apply()
+    }
+
+    /** Backup restore (iOS semantics): both blocklists are overwritten. */
+    fun restoreBlocked(tags: List<String>, authors: List<String>) {
+        blockedTags = tags.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        blockedAuthors = authors.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        revision++
+        prefs?.edit()
+            ?.putString("list", JSONArray(blockedTags).toString())
+            ?.putString("authors", JSONArray(blockedAuthors).toString())
+            ?.apply()
     }
 
     /** Record tags/authors learned from an album detail fetch (empty
@@ -362,6 +398,24 @@ object ReadHistory {
         if (albumId.isEmpty() || chapterId.isEmpty()) return
         val e = Entry(albumId, title, chapterId, page, System.currentTimeMillis())
         entries = (listOf(e) + entries.filter { it.albumId != albumId }).take(50)
+        persist()
+    }
+
+    /** Backup restore (iOS semantics): per album the newer entry wins;
+     *  the merged list stays newest-first, capped like record(). */
+    fun restoreMerged(incoming: List<Entry>) {
+        val byId = LinkedHashMap<String, Entry>()
+        for (e in entries) byId[e.albumId] = e
+        for (e in incoming) {
+            if (e.albumId.isEmpty() || e.chapterId.isEmpty()) continue
+            val cur = byId[e.albumId]
+            if (cur == null || e.ts > cur.ts) byId[e.albumId] = e
+        }
+        entries = byId.values.sortedByDescending { it.ts }.take(50)
+        persist()
+    }
+
+    private fun persist() {
         val arr = JSONArray()
         for (en in entries) {
             arr.put(JSONObject()
@@ -460,6 +514,26 @@ object ReadingStats {
     fun addSeconds(sec: Int) {
         secondsRead += sec
         prefs?.edit()?.putInt("seconds", secondsRead)?.apply()
+    }
+
+    data class BackupData(
+        val albums: Set<String>, val chapters: Set<String>,
+        val pages: Int, val seconds: Int, val episodePages: Map<String, Int>,
+    )
+
+    fun backupData(): BackupData =
+        BackupData(albums.toSet(), chapters.toSet(), pagesRead, secondsRead, episodePages.toMap())
+
+    /** Backup restore (iOS semantics): the stats are overwritten whole. */
+    fun restoreFromBackup(d: BackupData) {
+        albums = d.albums.toMutableSet()
+        chapters = d.chapters.toMutableSet()
+        episodePages = d.episodePages.toMutableMap()
+        pagesRead = d.pages
+        secondsRead = d.seconds
+        albumCount = albums.size
+        chapterCount = chapters.size
+        persist()
     }
 }
 
