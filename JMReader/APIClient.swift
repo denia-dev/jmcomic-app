@@ -62,9 +62,34 @@ final class JMClient {
     }
 
     func chapter(id: String) async throws -> ChapterData {
-        let data = try await request("chapter", params: ["id": id])
+        let params = ["id": id]
+        let data = try await request("chapter", params: params)
         guard let obj = data as? [String: Any] else { throw JMError.badResponse }
-        return ChapterData(dict: obj)
+        let first = ChapterData(dict: obj)
+        if Self.isReadable(first) { return first }
+        // The winning line answered 200 but handed back an empty image
+        // list (a known edge behaviour that leaves the reader with zero
+        // pages): walk the pool serially and take the first line that
+        // returns a readable chapter, pinning it as preferred.
+        var tried = Set<String>()
+        for host in orderedHosts() {
+            guard tried.insert(host).inserted else { continue }
+            guard let raw = try? await getOnce(host: host, path: "chapter", params: params),
+                  let dict = raw as? [String: Any] else { continue }
+            let candidate = ChapterData(dict: dict)
+            if Self.isReadable(candidate) {
+                preferredHost = host
+                return candidate
+            }
+        }
+        throw JMError.server("章节图片列表暂不可用，请重试或切换线路")
+    }
+
+    /// A chapter is readable only when it lists at least one image and
+    /// every entry is a non-blank file name.
+    private static func isReadable(_ ch: ChapterData) -> Bool {
+        !ch.images.isEmpty
+            && ch.images.allSatisfy { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
     }
 
     /// One page of an album's comments (`forum`, mode=manhua). Anonymous-readable.

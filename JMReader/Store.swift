@@ -893,6 +893,53 @@ final class SearchHistory: ObservableObject {
     }
 }
 
+/// Local browse history: every album whose detail page was opened,
+/// newest first. Deliberately separate from reading progress — opening
+/// a detail page records an entry even if nothing was read. On-device
+/// only, capped at 500 entries.
+final class BrowseHistoryStore: ObservableObject {
+    struct Entry: Codable, Identifiable {
+        var comic: Comic
+        var viewedAt: Double
+        var id: String { comic.id }
+    }
+
+    @Published private(set) var entries: [Entry] = []
+    private let key = "jm.browseHistory.v1"
+    private let cap = 500
+
+    init() {
+        if let data = UserDefaults.standard.data(forKey: key),
+           let list = try? JSONDecoder().decode([Entry].self, from: data) {
+            entries = list
+        }
+    }
+
+    func record(_ comic: Comic) {
+        guard !comic.id.isEmpty else { return }
+        entries.removeAll { $0.comic.id == comic.id }
+        entries.insert(Entry(comic: comic, viewedAt: Date().timeIntervalSince1970), at: 0)
+        entries = Array(entries.prefix(cap))
+        persist()
+    }
+
+    func remove(id: String) {
+        entries.removeAll { $0.comic.id == id }
+        persist()
+    }
+
+    func clear() {
+        entries = []
+        UserDefaults.standard.removeObject(forKey: key)
+    }
+
+    private func persist() {
+        if let data = try? JSONEncoder().encode(entries) {
+            UserDefaults.standard.set(data, forKey: key)
+        }
+    }
+}
+
 
 // MARK: - blocked tags (custom browse filter)
 
