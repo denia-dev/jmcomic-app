@@ -160,13 +160,14 @@ extension View {
 // MARK: - home (channels)
 
 enum HomeChannel: Identifiable, Equatable {
-    case recommend, latest, ai
+    case recommend, latest, ai, ranking
     case category(JMCategory)
     var id: String {
         switch self {
         case .recommend: return "recommend"
         case .latest: return "latest"
         case .ai: return "ai"
+        case .ranking: return "ranking"
         case .category(let c): return "cat-\(c.slug)"
         }
     }
@@ -175,6 +176,7 @@ enum HomeChannel: Identifiable, Equatable {
         case .recommend: return "推荐"
         case .latest: return "最新"
         case .ai: return "AI生成"
+        case .ranking: return "排行榜"
         case .category(let c): return c.name
         }
     }
@@ -188,7 +190,7 @@ struct HomeView: View {
     @State private var channel: HomeChannel = .recommend
 
     private var channels: [HomeChannel] {
-        [.recommend, .latest, .ai] + cats.map { .category($0) }
+        [.recommend, .latest, .ai, .ranking] + cats.map { .category($0) }
     }
 
     var body: some View {
@@ -204,6 +206,8 @@ struct HomeView: View {
                         FeedView(source: .latest)
                     case .ai:
                         FeedView(source: .tagSearch("AI生成"))
+                    case .ranking:
+                        RankingView()
                     case .category(let cat):
                         FeedView(source: .category(cat.slug))
                     }
@@ -1936,6 +1940,10 @@ struct SettingsView: View {
                            value: (blockStore.blockedTags.count + blockStore.blockedAuthors.count) == 0
                                ? nil : "\(blockStore.blockedTags.count + blockStore.blockedAuthors.count) 项") {
                         BlockedTagsView()
+                    }
+                    Divider().padding(.leading, 52)
+                    navRow(icon: "externaldrive", title: "备份与恢复", value: nil) {
+                        BackupRestoreView()
                     }
                     Divider().padding(.leading, 52)
                     Button {

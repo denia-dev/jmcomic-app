@@ -12,6 +12,27 @@ enum JMError: Error {
 ///  - when signed in: Authorization: Bearer <jwttoken>, Cookie: AVS=<member s>
 ///  - response envelope {code, data, errorMsg?}; `data` for content endpoints is a base64
 ///    AES-256-ECB ciphertext whose key is the token hex string itself.
+/// Ranking board periods. `orderParam` is the categories/filter `o`
+/// value the API uses for "most viewed within this time window".
+enum RankingPeriod: String, CaseIterable, Identifiable {
+    case day, week, month
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .day: return "日榜"
+        case .week: return "周榜"
+        case .month: return "月榜"
+        }
+    }
+    var orderParam: String {
+        switch self {
+        case .day: return "mv_t"
+        case .week: return "mv_w"
+        case .month: return "mv_m"
+        }
+    }
+}
+
 final class JMClient {
     static let shared = JMClient()
 
@@ -146,6 +167,23 @@ final class JMClient {
     func categoryFilter(slug: String, page: Int) async throws -> (total: Int, items: [Comic]) {
         let data = try await request("categories/filter",
                                       params: ["c": slug, "o": "new", "page": "\(page)"])
+        guard let obj = data as? [String: Any] else { return (0, []) }
+        return (anyInt(obj["total"]), Self.comicList(obj))
+    }
+
+    /// Ranking board for one period. Verified live 2026-12-04: the time
+    /// window is encoded in the `o` parameter of categories/filter
+    /// (mv_t / mv_w / mv_m, most-viewed within the window) with an
+    /// all-category `c=""` — this is how the jmcomic ecosystem builds its
+    /// day/week/month rankings. The separate `t` parameter is ignored by
+    /// both search and categories/filter (identical result sets with and
+    /// without it). Totals at verification: day 45, week 720, month 672.
+    /// List items carry no view/like counts; the board fills those in
+    /// from album details.
+    func ranking(period: RankingPeriod, page: Int) async throws -> (total: Int, items: [Comic]) {
+        let data = try await request("categories/filter",
+                                     params: ["c": "", "o": period.orderParam,
+                                              "page": "\(page)", "order": ""])
         guard let obj = data as? [String: Any] else { return (0, []) }
         return (anyInt(obj["total"]), Self.comicList(obj))
     }

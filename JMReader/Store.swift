@@ -870,6 +870,32 @@ final class LibraryStore: ObservableObject {
             UserDefaults.standard.set(data, forKey: progKey)
         }
     }
+
+    /// Merge a user backup into the local library (see UserDataBackup):
+    /// favorites union by id, the newer favorite date wins per album,
+    /// progress keeps the newer entry per album. Persists everything and
+    /// bumps progressTick so open pages refresh immediately.
+    func restoreFromBackup(favorites incoming: [Comic], favDates incomingDates: [String: Double],
+                           progress incomingProgress: [String: ProgressEntry]) {
+        let existingIds = Set(favorites.map(\.id))
+        for comic in incoming where !existingIds.contains(comic.id) {
+            favorites.append(comic)
+        }
+        for (id, date) in incomingDates where date > (favDates[id] ?? 0) {
+            favDates[id] = date
+        }
+        favorites.sort { favDate(for: $0) > favDate(for: $1) }
+        for (id, entry) in incomingProgress {
+            if let cur = progress[id], cur.updatedAt >= entry.updatedAt { continue }
+            progress[id] = entry
+        }
+        saveFavDates()
+        if let data = try? JSONEncoder().encode(favorites) {
+            try? data.write(to: favURL, options: .atomic)
+        }
+        persistProgress()
+        noteProgressChanged()
+    }
 }
 
 final class SearchHistory: ObservableObject {
@@ -890,6 +916,12 @@ final class SearchHistory: ObservableObject {
     func clear() {
         items = []
         UserDefaults.standard.removeObject(forKey: key)
+    }
+
+    /// Replace the history with a restored backup's list.
+    func restore(_ newItems: [String]) {
+        items = Array(newItems.prefix(12))
+        UserDefaults.standard.set(items, forKey: key)
     }
 }
 
@@ -925,6 +957,19 @@ final class BrowseHistoryStore: ObservableObject {
 
     func remove(id: String) {
         entries.removeAll { $0.comic.id == id }
+        persist()
+    }
+
+    /// Merge a restored backup's entries: per album the newer view wins,
+    /// the merged list stays newest-first and capped.
+    func restoreMerged(_ incoming: [Entry]) {
+        var byId: [String: Entry] = [:]
+        for e in entries { byId[e.comic.id] = e }
+        for e in incoming {
+            if let cur = byId[e.comic.id], cur.viewedAt >= e.viewedAt { continue }
+            byId[e.comic.id] = e
+        }
+        entries = Array(byId.values.sorted { $0.viewedAt > $1.viewedAt }.prefix(cap))
         persist()
     }
 
@@ -1022,6 +1067,16 @@ final class BlockTagStore: ObservableObject {
 
     func removeAuthor(_ author: String) {
         blockedAuthors.removeAll { $0 == author }
+        UserDefaults.standard.set(blockedAuthors, forKey: authorListKey)
+    }
+
+    /// Overwrite the blocklists from a restored backup. The learned
+    /// tag/author caches are derived data and re-learn on their own, so
+    /// they are not part of the backup.
+    func restoreBlocked(tags: [String], authors: [String]) {
+        blockedTags = tags
+        blockedAuthors = authors
+        UserDefaults.standard.set(blockedTags, forKey: listKey)
         UserDefaults.standard.set(blockedAuthors, forKey: authorListKey)
     }
 
@@ -1260,5 +1315,27 @@ final class ReadingStatsStore: ObservableObject {
         guard s > 0 else { return }
         snap.seconds += s
         persist()
+    }
+
+    /// Codable mirror of Snapshot for the user backup file.
+    struct BackupSnapshot: Codable {
+        var albums: [String] = []
+        var chapters: [String] = []
+        var pages: Int = 0
+        var seconds: Int = 0
+        var episodePages: [String: Int] = [:]
+    }
+
+    func backupSnapshot() -> BackupSnapshot {
+        BackupSnapshot(albums: snap.albums, chapters: snap.chapters, pages: snap.pages,
+                       seconds: snap.seconds, episodePages: snap.episodePages)
+    }
+
+    /// Overwrite the stats with a restored backup and republish the totals.
+    func restoreFromBackup(_ b: BackupSnapshot) {
+        snap = Snapshot(albums: b.albums, chapters: b.chapters, pages: b.pages,
+                        seconds: b.seconds, episodePages: b.episodePages)
+        persist()
+        publish()
     }
 }

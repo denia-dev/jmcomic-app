@@ -364,6 +364,26 @@ final class LocalBookStore: ObservableObject {
 
     func noteReaderClosed() { progressTick &+= 1 }
 
+    /// Merge restored local-book reading positions (user backup): per
+    /// book the entry with the newer timestamp wins. Positions for books
+    /// that are not imported on this device stay dormant and harmless.
+    func restoreProgressMerged(_ incoming: [String: [String: Int]]) {
+        var changed = false
+        for (id, entry) in incoming {
+            if let cur = progress[id], (entry["ts"] ?? 0) < (cur["ts"] ?? 0) { continue }
+            if progress[id] != entry {
+                progress[id] = entry
+                changed = true
+            }
+        }
+        if changed {
+            if let data = try? JSONEncoder().encode(progress) {
+                UserDefaults.standard.set(data, forKey: progressKey)
+            }
+            noteReaderClosed()
+        }
+    }
+
     private func persistIndex() {
         if let data = try? JSONEncoder().encode(books) {
             try? data.write(to: indexURL, options: .atomic)
