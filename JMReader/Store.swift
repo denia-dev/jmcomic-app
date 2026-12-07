@@ -198,11 +198,17 @@ final class AccountStore: ObservableObject {
     /// The store-owned bulk-load task (see loadAllCloud). Kept here so
     /// the load outlives whichever view happened to trigger it.
     private var cloudBulkTask: Task<Void, Never>?
-    /// True once a bulk load has union-fetched pages until the unique
-    /// count reached the server total. Merging filters duplicate ids
-    /// (the server list shifts while paging), so completeness is the
-    /// count reaching the total — never pages attempted.
+    /// True once a bulk load has run to completion: the union of
+    /// fetched pages either covers every id the server reports
+    /// (locally removed favorites included — they still count in
+    /// the server total, so demanding the DISPLAYED count reach
+    /// the total made this unreachable and froze earliest-first
+    /// sorting) or a full pass surfaced no new ids at all, i.e.
+    /// the union has converged on everything reachable.
     @Published private(set) var cloudAllFetched = false
+    /// Non-default folders whose bulk load has run to completion
+    /// (same semantics as cloudAllFetched, per folder).
+    private var folderBulkDone: Set<String> = []
     private var cloudPage = 0
     private var cloudPageSize = 0
     private var cloudOwner: String?
@@ -379,7 +385,9 @@ final class AccountStore: ObservableObject {
         cloudFolderId == "0" ? cloudTotal : (folderTotals[cloudFolderId] ?? 0)
     }
     var displayedCloudFullyLoaded: Bool {
-        if cloudFolderId == "0" && cloudAllFetched { return true }
+        if cloudFolderId == "0" {
+            if cloudAllFetched { return true }
+        } else if folderBulkDone.contains(cloudFolderId) { return true }
         return displayedCloudTotal > 0 && displayedCloud.count >= displayedCloudTotal
     }
 
@@ -591,7 +599,7 @@ final class AccountStore: ObservableObject {
             cloudOwner = username
             cloudBulkTask?.cancel()
             cloudBulkTask = nil
-            cloudFavorites = []; cloudPage = 0; cloudTotal = 0; cloudPageSize = 0; cloudAllFetched = false
+            cloudFavorites = []; cloudPage = 0; cloudTotal = 0; cloudPageSize = 0; cloudAllFetched = false; folderBulkDone = []
             cloudFolders = []; cloudFolderId = "0"
             folderItems = [:]; folderTotals = [:]; folderPages = [:]
             if let user = username { loadTombstones(for: user); loadRemovedFavs(for: user) }
@@ -664,7 +672,7 @@ final class AccountStore: ObservableObject {
             syncFavoritesCount(res.total)
             persistCloudSnapshot()
         } else {
-            cloudFavorites = []; cloudPage = 0; cloudTotal = 0; cloudPageSize = 0; cloudAllFetched = false
+            cloudFavorites = []; cloudPage = 0; cloudTotal = 0; cloudPageSize = 0; cloudAllFetched = false; folderBulkDone = []
             await loadCloudPage()
         }
     }
@@ -787,6 +795,7 @@ final class AccountStore: ObservableObject {
                 if displayedCloud.count <= before { break }
                 folderPages[fid] = 0
             }
+            folderBulkDone.insert(fid)
             return
         }
         // Two view tasks can ask for this at once; overlapping runs used to
@@ -816,9 +825,18 @@ final class AccountStore: ObservableObject {
         // killed the app (0x8BADF00D, crash log 2026-11-03). The one
         // exception is earliest-first mode, which publishes per fetched
         // wave so the tail lands early (see the branch below).
+        // Completeness is measured against serverSeen — every unique
+        // id the server returned, locally removed ones included. They
+        // still count in the server total, so measuring the displayed
+        // (post-filter) count against the total never reaches it once
+        // a single favorite was removed in-app, and earliest-first
+        // sorting stayed locked off forever (build 91 report). A pass
+        // that surfaces no new ids at all also completes the load:
+        // the union has converged on everything the shifting
+        // snapshots will ever show.
         var merged = cloudFavorites
-        var seen = Set(merged.map(\.id))
-        var complete = merged.count >= cloudTotal
+        var serverSeen = Set(merged.map(\.id))
+        var complete = serverSeen.count >= cloudTotal
         var pass = 0
         while !complete, pass < 4 {
             pass += 1
@@ -829,12 +847,11 @@ final class AccountStore: ObservableObject {
                 pages = Array(1...totalPages)
             }
             if pages.isEmpty { break }
-            let before = merged.count
+            let seenBefore = serverSeen.count
             if favSortNewest {
                 let fetched = await fetchFavoritePages(pages)
                 for p in pages {
-                    for item in fetched[p] ?? [] where !seen.contains(item.id) && !isRemovedFav(item.id) {
-                        seen.insert(item.id)
+                    for item in fetched[p] ?? [] where serverSeen.insert(item.id).inserted && !isRemovedFav(item.id) {
                         merged.append(item)
                     }
                 }
@@ -849,8 +866,7 @@ final class AccountStore: ObservableObject {
                 // of after all ~55 pages. Publishes here are once per
                 // wave (~7 for a big account), not per item — the
                 // freeze lesson above is about per-item publishes.
-                // The union/completeness rule is unchanged — unique
-                // count vs the server total.
+                // Completeness follows the serverSeen rule above.
                 var buffered: [Int: [Comic]] = [:]
                 let descending = pages.sorted(by: >)
                 for chunkStart in stride(from: 0, to: descending.count, by: 8) {
@@ -858,17 +874,16 @@ final class AccountStore: ObservableObject {
                     let fetched = await fetchFavoritePages(chunk)
                     for (p, items) in fetched { buffered[p] = items }
                     for p in pages {
-                        for item in buffered[p] ?? [] where !seen.contains(item.id) && !isRemovedFav(item.id) {
-                            seen.insert(item.id)
+                        for item in buffered[p] ?? [] where serverSeen.insert(item.id).inserted && !isRemovedFav(item.id) {
                             merged.append(item)
                         }
                     }
                     if merged.count != cloudFavorites.count { cloudFavorites = merged }
-                    if merged.count >= cloudTotal { complete = true; break }
+                    if serverSeen.count >= cloudTotal { complete = true; break }
                 }
             }
-            if merged.count >= cloudTotal { complete = true; break }
-            if merged.count == before { break } // full pass added nothing: stop
+            if serverSeen.count >= cloudTotal { complete = true; break }
+            if serverSeen.count == seenBefore { complete = true; break } // converged: a full pass surfaced no new ids
         }
         if merged.count != cloudFavorites.count { cloudFavorites = merged }
         cloudPage = totalPages
@@ -914,7 +929,7 @@ final class AccountStore: ObservableObject {
         Keychain.remove("username")
         username = nil
         stats = nil
-        cloudFavorites = []; cloudTotal = 0; cloudPage = 0; cloudPageSize = 0; cloudOwner = nil; cloudAllFetched = false
+        cloudFavorites = []; cloudTotal = 0; cloudPage = 0; cloudPageSize = 0; cloudOwner = nil; cloudAllFetched = false; folderBulkDone = []
         cloudFolders = []; cloudFolderId = "0"
         folderItems = [:]; folderTotals = [:]; folderPages = [:]
         clearTombstones(for: outgoing)
