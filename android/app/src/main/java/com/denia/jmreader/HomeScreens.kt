@@ -19,6 +19,7 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
@@ -56,20 +57,34 @@ fun PagedGrid(loader: suspend (Int) -> List<JmApi.Album>, router: Router, key: A
     suspend fun load(next: Int) {
         loading = true
         try {
-            // Page 1 used to fail silently/vanish on a transient API error
-            // (e.g. the search page's recommendations) — retry it twice.
-            var got: List<JmApi.Album>? = null
-            var lastErr: Exception? = null
-            val attempts = if (next == 1) 3 else 1
-            for (a in 1..attempts) {
-                try { got = loader(next); break }
-                catch (e: Exception) { lastErr = e; if (a < attempts) delay(1500L * a) }
+            // Every fetched page passes the block gate BEFORE it is
+            // published (see BlockTags.gatedVisible). A page the gate
+            // empties entirely must not dead-end the grid, so keep
+            // paging within this call — bounded, like the iOS loader.
+            var n = next
+            var hops = 0
+            while (hops < 10) {
+                hops++
+                // Page 1 used to fail silently/vanish on a transient API error
+                // (e.g. the search page's recommendations) — retry it twice.
+                var got: List<JmApi.Album>? = null
+                var lastErr: Exception? = null
+                val attempts = if (n == 1) 3 else 1
+                for (a in 1..attempts) {
+                    try { got = loader(n); break }
+                    catch (e: CancellationException) { throw e }
+                    catch (e: Exception) { lastErr = e; if (a < attempts) delay(1500L * a) }
+                }
+                val result = got ?: throw (lastErr ?: Exception("加载失败"))
+                page = n
+                if (result.isEmpty()) { hasMore = false; break }
+                val gated = BlockTags.gatedVisible(result)
+                items = if (n == 1) gated else items + gated
+                if (gated.isNotEmpty()) break
+                n++
             }
-            val result = got ?: throw (lastErr ?: Exception("加载失败"))
-            items = if (next == 1) result else items + result
-            page = next
-            if (result.isEmpty()) hasMore = false
-        } catch (e: Exception) { error = e.message }
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) { error = e.message }
         loading = false
     }
     val scope = rememberCoroutineScope()
@@ -113,7 +128,7 @@ fun HomeScreen(router: Router, goProfile: () -> Unit, goSearch: () -> Unit = {})
     var categories by remember { mutableStateOf<List<JmApi.Category>>(emptyList()) }
     LaunchedEffect(Unit) { try { categories = JmApi.categories() } catch (e: Exception) {} }
     val channels = remember(categories) {
-        listOf(Channel("推荐", null), Channel("最新", "latest"), Channel("随机", "random")) +
+        listOf(Channel("推荐", null), Channel("最新", "latest"), Channel("随机", "random"), Channel("排行榜", "ranking")) +
             categories.filter { it.slug.isNotEmpty() }.map { Channel(it.name, it.slug) }
     }
     var selected by remember { mutableIntStateOf(0) }
@@ -157,6 +172,7 @@ fun HomeScreen(router: Router, goProfile: () -> Unit, goSearch: () -> Unit = {})
             ch.slug == null -> RecommendContent(router)
             ch.slug == "latest" -> PagedGrid(loader = { p -> JmApi.latest(p) }, router = router, key = "latest")
             ch.slug == "random" -> PagedGrid(loader = { p -> if (p == 1) JmApi.randomPool() else emptyList() }, router = router, key = "random")
+            ch.slug == "ranking" -> RankingContent(router)
             else -> PagedGrid(loader = { p -> JmApi.categoryFilter(ch.slug, p) }, router = router, key = "cat-${ch.slug}")
         }
     }
@@ -191,9 +207,14 @@ fun RecommendContent(router: Router) {
     var reload by remember { mutableIntStateOf(0) }
     LaunchedEffect(reload) {
         try {
-            sections = JmApi.promote().filter { it.first != "連載更新" }
-            randoms = JmApi.randomPool()
-        } catch (e: Exception) { error = e.message }
+            // Gate each section before publishing it (see
+            // BlockTags.gatedVisible); the render-time visible() calls
+            // below stay as the safety net for gate-timeout stragglers.
+            val raw = JmApi.promote().filter { it.first != "連載更新" }
+            sections = raw.map { (title, albums) -> title to BlockTags.gatedVisible(albums) }
+            randoms = BlockTags.gatedVisible(JmApi.randomPool())
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) { error = e.message }
     }
     LaunchedEffect(sections, randoms) {
         sections?.forEach { BlockTags.prefetch(scope, it.second) }

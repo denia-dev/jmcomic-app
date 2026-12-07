@@ -6,9 +6,14 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -41,6 +46,24 @@ class LibraryStore(context: Context) {
 
     fun removeFavorite(id: String) {
         save(localFavorites().filter { it.id != id })
+    }
+
+    /** Raw favorite timestamps (millis) for the user backup export. */
+    fun favDatesSnapshot(): Map<String, Long> = favDates()
+
+    /** Backup restore (iOS semantics): favorites union — an album present
+     *  in both keeps the copy with the newer favorite date. */
+    fun restoreFromBackup(favs: List<JmApi.Album>, datesMs: Map<String, Long>) {
+        val merged = LinkedHashMap<String, Pair<JmApi.Album, Long>>()
+        for (a in localFavorites()) merged[a.id] = a to (favDates()[a.id] ?: 0L)
+        for (a in favs) {
+            val d = datesMs[a.id] ?: 0L
+            val cur = merged[a.id]
+            if (cur == null || d > cur.second) merged[a.id] = a to d
+        }
+        save(merged.values.map { it.first })
+        val dates = merged.mapValues { it.value.second }
+        prefs.edit().putString("favdates", JSONObject(dates as Map<*, *>).toString()).apply()
     }
 
     private fun save(list: List<JmApi.Album>) {
@@ -145,6 +168,13 @@ class HistoryStore(context: Context) {
         prefs.edit().putString("queries", arr.toString()).apply()
     }
     fun clear() { prefs.edit().remove("queries").apply() }
+
+    /** Backup restore (iOS semantics): search history is overwritten. */
+    fun restore(list: List<String>) {
+        val clean = list.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        val arr = JSONArray(); clean.forEach { arr.put(it) }
+        prefs.edit().putString("queries", arr.toString()).apply()
+    }
 }
 
 /** Albums unfavorited in-app, remembered for 7 days. The favorites hosts
@@ -253,6 +283,17 @@ object BlockTags {
         prefs?.edit()?.putString("authors", JSONArray(blockedAuthors).toString())?.apply()
     }
 
+    /** Backup restore (iOS semantics): both blocklists are overwritten. */
+    fun restoreBlocked(tags: List<String>, authors: List<String>) {
+        blockedTags = tags.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        blockedAuthors = authors.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        revision++
+        prefs?.edit()
+            ?.putString("list", JSONArray(blockedTags).toString())
+            ?.putString("authors", JSONArray(blockedAuthors).toString())
+            ?.apply()
+    }
+
     /** Record tags/authors learned from an album detail fetch (empty
      * recorded too, so tag-less albums are not refetched forever). The
      * whole-cache JSON encode runs on an IO scope: doing it on the caller
@@ -295,6 +336,78 @@ object BlockTags {
     fun visible(items: List<JmApi.Album>): List<JmApi.Album> {
         if (blockedTags.isEmpty() && blockedAuthors.isEmpty()) return items
         return items.filter { !isBlocked(it) }
+    }
+
+    /** True when the cheap sync checks pass but a cache the ACTIVE
+     *  filter still needs is missing, so the verdict could still flip
+     *  once the album's details are learned. Mirrors the iOS
+     *  BlockTagStore.verdictPending. */
+    fun verdictPending(album: JmApi.Album): Boolean {
+        if (blockedTags.isNotEmpty() && !tagCache.containsKey(album.id)) return true
+        if (blockedAuthors.isNotEmpty() && !authorCache.containsKey(album.id)) return true
+        return false
+    }
+
+    /** Fetch one album's detail tags/authors into the caches. Failures
+     *  stay uncached and retry another time. */
+    private suspend fun learnOne(id: String) {
+        try {
+            val d = JmApi.album(id)
+            val t = d.optJSONArray("tags")
+            val tags = mutableListOf<String>()
+            if (t != null) for (i in 0 until t.length()) tags.add(t.optString(i))
+            val authors = mutableListOf<String>()
+            val a = d.opt("author")
+            if (a is JSONArray) for (i in 0 until a.length()) authors.add(a.optString(i))
+            else if (a is String && a.isNotEmpty()) authors.add(a)
+            remember(id, tags, authors)
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) { /* leave unknown; retried another time */ }
+    }
+
+    /** Learn details for the given ids, 4 at a time (the shared
+     *  semaphore). Shared by the publish gate; callers manage
+     *  inFlight membership. */
+    private suspend fun learnDetails(ids: List<String>) {
+        coroutineScope {
+            ids.map { id -> async { sem.withPermit { learnOne(id) } } }.awaitAll()
+        }
+    }
+
+    /** Publish gate for list pages: resolve the verdict of every item
+     *  whose tags/authors are still unknown BEFORE the page joins the
+     *  displayed list, so a blocked album never appears on screen and
+     *  then vanishes when its tags land (the old flow: show first,
+     *  learn in the background, re-filter — the grid visibly lost
+     *  rows and reflowed). Cached verdicts resolve instantly.
+     *  Resolution is bounded: after 1.5 s the still-unknown items
+     *  pass through unchecked (the pre-gate behavior) and keep
+     *  learning in the background — the learn runs in the store-owned
+     *  ioScope, so the caller going away cannot cancel it; if a
+     *  straggler later turns out blocked, remember()'s revision bump
+     *  removes it the old way. Mirrors the iOS gatedVisible. */
+    suspend fun gatedVisible(items: List<JmApi.Album>): List<JmApi.Album> {
+        if (blockedTags.isEmpty() && blockedAuthors.isEmpty()) return items
+        val pending = items.filter { !isBlocked(it) && verdictPending(it) }
+        if (pending.isEmpty()) return visible(items)
+        val fresh = pending.map { it.id }.filter { !inFlight.contains(it) }
+        if (fresh.isNotEmpty()) {
+            inFlight.addAll(fresh)
+            ioScope.launch {
+                learnDetails(fresh)
+                fresh.forEach { inFlight.remove(it) }
+            }
+        }
+        // Bounded wait for the verdicts (ours or an in-flight
+        // prefetch's); poll the caches, never block the thread. A
+        // cancelled caller abandons the wait via delay()'s
+        // CancellationException — the learn above carries on.
+        val deadline = System.currentTimeMillis() + 1500
+        while (System.currentTimeMillis() < deadline) {
+            if (pending.all { !verdictPending(it) }) break
+            delay(100)
+        }
+        return visible(items)
     }
 
     /** Background: learn tags/authors for listed albums whose data an
@@ -362,6 +475,24 @@ object ReadHistory {
         if (albumId.isEmpty() || chapterId.isEmpty()) return
         val e = Entry(albumId, title, chapterId, page, System.currentTimeMillis())
         entries = (listOf(e) + entries.filter { it.albumId != albumId }).take(50)
+        persist()
+    }
+
+    /** Backup restore (iOS semantics): per album the newer entry wins;
+     *  the merged list stays newest-first, capped like record(). */
+    fun restoreMerged(incoming: List<Entry>) {
+        val byId = LinkedHashMap<String, Entry>()
+        for (e in entries) byId[e.albumId] = e
+        for (e in incoming) {
+            if (e.albumId.isEmpty() || e.chapterId.isEmpty()) continue
+            val cur = byId[e.albumId]
+            if (cur == null || e.ts > cur.ts) byId[e.albumId] = e
+        }
+        entries = byId.values.sortedByDescending { it.ts }.take(50)
+        persist()
+    }
+
+    private fun persist() {
         val arr = JSONArray()
         for (en in entries) {
             arr.put(JSONObject()
@@ -461,6 +592,26 @@ object ReadingStats {
         secondsRead += sec
         prefs?.edit()?.putInt("seconds", secondsRead)?.apply()
     }
+
+    data class BackupData(
+        val albums: Set<String>, val chapters: Set<String>,
+        val pages: Int, val seconds: Int, val episodePages: Map<String, Int>,
+    )
+
+    fun backupData(): BackupData =
+        BackupData(albums.toSet(), chapters.toSet(), pagesRead, secondsRead, episodePages.toMap())
+
+    /** Backup restore (iOS semantics): the stats are overwritten whole. */
+    fun restoreFromBackup(d: BackupData) {
+        albums = d.albums.toMutableSet()
+        chapters = d.chapters.toMutableSet()
+        episodePages = d.episodePages.toMutableMap()
+        pagesRead = d.pages
+        secondsRead = d.seconds
+        albumCount = albums.size
+        chapterCount = chapters.size
+        persist()
+    }
 }
 
 /** App settings (mirror of the iOS SettingsView): auto check-in, reader mode. */
@@ -478,6 +629,8 @@ object Settings {
         private set
     var novelFontSize by mutableIntStateOf(17)
         private set
+    var favSortNewest by mutableStateOf(true)
+        private set
 
     fun init(context: Context) {
         if (prefs != null) return
@@ -489,6 +642,7 @@ object Settings {
         recommendForYou = p.getBoolean("recommendForYou", false)
         novelMode = p.getString("novelMode", "scroll") ?: "scroll"
         novelFontSize = p.getInt("novelFontSize", 17)
+        favSortNewest = p.getBoolean("favSortNewest", true)
     }
 
     fun updateAutoCheckIn(v: Boolean) { autoCheckIn = v; prefs?.edit()?.putBoolean("autoCheckIn", v)?.apply() }
@@ -497,6 +651,7 @@ object Settings {
     fun updateNovelFontSize(v: Int) { novelFontSize = v; prefs?.edit()?.putInt("novelFontSize", v)?.apply() }
     fun updateReaderMode(v: String) { readerMode = v; prefs?.edit()?.putString("readerMode", v)?.apply() }
     fun updateReaderRtl(v: Boolean) { readerRtl = v; prefs?.edit()?.putBoolean("readerRtl", v)?.apply() }
+    fun updateFavSortNewest(v: Boolean) { favSortNewest = v; prefs?.edit()?.putBoolean("favSortNewest", v)?.apply() }
 
     var autoCheckinDay: String
         get() = prefs?.getString("autoCheckinDay", "") ?: ""

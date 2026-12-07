@@ -296,6 +296,7 @@ fun FavoritesSection(router: Router, account: AccountStore, library: LibraryStor
     var query by remember { mutableStateOf("") }
     var cloud by remember { mutableStateOf<List<JmApi.Album>>(emptyList()) }
     var cloudTotal by remember { mutableIntStateOf(0) }
+    var cloudComplete by remember { mutableStateOf(false) }
     var local by remember { mutableStateOf(library.localFavorites()) }
     var folders by remember { mutableStateOf<List<JmApi.Folder>>(listOf(JmApi.Folder("0", "默认收藏"))) }
     var folderId by remember { mutableStateOf("0") }
@@ -314,6 +315,7 @@ fun FavoritesSection(router: Router, account: AccountStore, library: LibraryStor
     LaunchedEffect(loggedIn, folderId, cloudReload) {
         local = library.localFavorites()
         if (loggedIn) {
+            cloudComplete = false
             FolderRegistry.syncFromCloud(account)
             try {
                 val (total, first, serverFolders) = JmApi.favorites(1, folderId)
@@ -345,6 +347,7 @@ fun FavoritesSection(router: Router, account: AccountStore, library: LibraryStor
                     cloud = all
                     page++
                 }
+                cloudComplete = all.size >= total
                 if (incomplete) msg = "部分收藏没加载完，点「云端」标签可继续重试"
             } catch (e: Exception) { msg = "云端收藏加载失败，点「云端」标签可重试" }
         }
@@ -360,6 +363,9 @@ fun FavoritesSection(router: Router, account: AccountStore, library: LibraryStor
         FilterChip(selected = tab == 1, onClick = { tab = 1 }, label = { Text("本地 ${local.size}") },
             colors = FilterChipDefaults.filterChipColors(selectedContainerColor = Pink, selectedLabelColor = Color.White))
         Spacer(Modifier.weight(1f))
+        TextButton(onClick = { Settings.updateFavSortNewest(!Settings.favSortNewest) }) {
+            Text(if (Settings.favSortNewest) "最近收藏" else "最早收藏", color = Pink, fontSize = 13.sp)
+        }
         if (loggedIn && tab == 0) {
             TextButton(onClick = { moveMode = !moveMode; if (moveMode) selectMode = false }) {
                 Text(if (moveMode) "完成" else "整理", color = Pink, fontSize = 13.sp)
@@ -419,7 +425,14 @@ fun FavoritesSection(router: Router, account: AccountStore, library: LibraryStor
         ),
         modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp))
     msg?.let { Text(it, fontSize = 12.sp, color = Pink, modifier = Modifier.padding(bottom = 6.dp)) }
-    val source = if (tab == 0 && loggedIn) cloud else local
+    // Sort (iOS semantics): newest = the loader's own order (server
+    // order for cloud, favorite-date descending for local); earliest
+    // = the whole list reversed — for cloud only once the full list
+    // has landed, since reversing a partial list is meaningless.
+    val source = when {
+        tab == 0 && loggedIn -> if (Settings.favSortNewest || !cloudComplete) cloud else cloud.reversed()
+        else -> if (Settings.favSortNewest) local else local.reversed()
+    }
     val filtered = if (query.isBlank()) source else source.filter {
         it.name.contains(query, true) || it.author.contains(query, true)
     }
@@ -764,6 +777,16 @@ fun DetailScreen(dest: DetailDest, router: Router, account: AccountStore, librar
                                 }
                             }
                         }
+                    }
+                    // Description sits below the chapter list, as on iOS;
+                    // an empty description takes no space at all.
+                    val description = d.optString("description").trim()
+                    if (description.isNotEmpty()) {
+                        Spacer(Modifier.height(18.dp))
+                        Text("简介", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                        Spacer(Modifier.height(8.dp))
+                        Text(description, fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
             }
