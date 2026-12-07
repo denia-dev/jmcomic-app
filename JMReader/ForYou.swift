@@ -147,12 +147,12 @@ struct ForYouView: View {
         if favs.count < 5 {
             thinProfile = true
             let pool = await TasteEngine.latestPool()
-            if !pool.isEmpty { items = pool }
+            if !pool.isEmpty { items = await blockStore.gatedVisible(pool) }
             return
         }
         thinProfile = false
         let profile = await TasteEngine.buildProfile(favorites: favs, blocks: blockStore)
         let got = await TasteEngine.candidates(profile: profile, favorites: favs, shift: shift)
-        if !got.isEmpty { items = got }
+        if !got.isEmpty { items = await blockStore.gatedVisible(got) }
     }
 }

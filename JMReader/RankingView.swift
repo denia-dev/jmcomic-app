@@ -147,20 +147,33 @@ struct RankingView: View {
         if !items.isEmpty && items.count >= total { reachedEnd = true; return }
         loading = true
         defer { if gen == generation { loading = false } }
-        do {
-            let res = try await JMClient.shared.ranking(period: period, page: page + 1)
-            guard gen == generation else { return }
-            total = res.total
-            if res.items.isEmpty { reachedEnd = true; return }
-            page += 1
-            let known = Set(items.map(\.id))
-            let fresh = res.items.filter { !known.contains($0.id) }
-            items += fresh
-            prefetchStats(for: fresh)
-        } catch {
-            guard gen == generation else { return }
-            if items.isEmpty { loadFailed = true }
-            reachedEnd = true
+        // Pages pass the block gate before publishing (see
+        // BlockTagStore.gatedVisible); rankedRows' render-time
+        // isBlocked filter stays as the safety net. A page the gate
+        // empties keeps this call paging — bounded like the feeds.
+        var hops = 0
+        while hops < 10 && !reachedEnd {
+            hops += 1
+            do {
+                let res = try await JMClient.shared.ranking(period: period, page: page + 1)
+                guard gen == generation else { return }
+                total = res.total
+                if res.items.isEmpty { reachedEnd = true; return }
+                page += 1
+                let known = Set(items.map(\.id))
+                let fresh = res.items.filter { !known.contains($0.id) }
+                let gated = await blockStore.gatedVisible(fresh)
+                guard gen == generation else { return }
+                items += gated
+                prefetchStats(for: gated)
+                if !gated.isEmpty { return }
+                if items.count >= total { reachedEnd = true; return }
+            } catch {
+                guard gen == generation else { return }
+                if items.isEmpty { loadFailed = true }
+                reachedEnd = true
+                return
+            }
         }
     }
 

@@ -195,10 +195,13 @@ final class AccountStore: ObservableObject {
     @Published private(set) var cloudTotal = 0
     @Published private(set) var cloudLoading = false
     private var cloudBulkLoading = false
-    /// True once every favorites page has been fetched at least once.
-    /// Merging filters duplicate ids (the server list shifts while
-    /// paging), so the merged count can stay below the server total
-    /// forever — completeness is tracked by pages fetched, not count.
+    /// The store-owned bulk-load task (see loadAllCloud). Kept here so
+    /// the load outlives whichever view happened to trigger it.
+    private var cloudBulkTask: Task<Void, Never>?
+    /// True once a bulk load has union-fetched pages until the unique
+    /// count reached the server total. Merging filters duplicate ids
+    /// (the server list shifts while paging), so completeness is the
+    /// count reaching the total — never pages attempted.
     @Published private(set) var cloudAllFetched = false
     private var cloudPage = 0
     private var cloudPageSize = 0
@@ -210,6 +213,28 @@ final class AccountStore: ObservableObject {
         var pages: Int
         var pageSize: Int
         var items: [Comic]
+        var allFetched: Bool = false
+
+        enum CodingKeys: String, CodingKey { case owner, total, pages, pageSize, items, allFetched }
+
+        init(owner: String, total: Int, pages: Int, pageSize: Int, items: [Comic], allFetched: Bool) {
+            self.owner = owner; self.total = total; self.pages = pages
+            self.pageSize = pageSize; self.items = items; self.allFetched = allFetched
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            owner = try c.decode(String.self, forKey: .owner)
+            total = try c.decode(Int.self, forKey: .total)
+            pages = try c.decode(Int.self, forKey: .pages)
+            pageSize = try c.decode(Int.self, forKey: .pageSize)
+            items = try c.decode([Comic].self, forKey: .items)
+            // Snapshots written before build 91 have no allFetched key;
+            // a missing flag decodes as false ("not known complete") —
+            // displayedCloudFullyLoaded's count check still covers a
+            // snapshot whose items already reach the total.
+            allFetched = try c.decodeIfPresent(Bool.self, forKey: .allFetched) ?? false
+        }
     }
     private let cloudKey = "jm.cloudFav.v1"
 
@@ -527,7 +552,8 @@ final class AccountStore: ObservableObject {
     private func writeCloudSnapshot(owner: String) {
         let gen = persistGen
         let snap = CloudFavSnapshot(owner: owner, total: cloudTotal, pages: cloudPage,
-                                    pageSize: cloudPageSize, items: cloudFavorites)
+                                    pageSize: cloudPageSize, items: cloudFavorites,
+                                    allFetched: cloudAllFetched)
         let key = cloudKey
         Task.detached(priority: .utility) {
             if let data = try? JSONEncoder().encode(snap) {
@@ -554,6 +580,7 @@ final class AccountStore: ObservableObject {
         cloudTotal = snap.total
         cloudPage = snap.pages
         cloudPageSize = snap.pageSize
+        cloudAllFetched = snap.allFetched
     }
 
     /// Reset only when the signed-in account changes. Warm cache (memory or disk)
@@ -562,6 +589,8 @@ final class AccountStore: ObservableObject {
         guard isLoggedIn else { return }
         if cloudOwner != username {
             cloudOwner = username
+            cloudBulkTask?.cancel()
+            cloudBulkTask = nil
             cloudFavorites = []; cloudPage = 0; cloudTotal = 0; cloudPageSize = 0; cloudAllFetched = false
             cloudFolders = []; cloudFolderId = "0"
             folderItems = [:]; folderTotals = [:]; folderPages = [:]
@@ -582,7 +611,8 @@ final class AccountStore: ObservableObject {
     /// 55-page refetch on most profile visits, which is exactly the
     /// heavy path behind the intermittent profile freezes. Now:
     /// additions at the front are prepended after a short overlap walk,
-    /// and only a SHRINK (unfavorited elsewhere) falls back to a reload.
+    /// and a SHRINK must first be confirmed by a second read and is
+    /// then repaired in place by id (see repairShrunkCloudCache).
     private func reconcileCloudCache() async {
         guard let res = try? await JMClient.shared.favorites(page: 1) else { return }
         noteFolders(res.folders)
@@ -598,8 +628,19 @@ final class AccountStore: ObservableObject {
             return
         }
         if res.total < cloudFavorites.count {
-            cloudFavorites = []; cloudPage = 0; cloudTotal = 0; cloudPageSize = 0; cloudAllFetched = false
-            await loadCloudPage()
+            // A single page-1 read saying the total SHRANK used to
+            // clear the whole cache and reload from page 1. But the
+            // favorites hosts serve shifting snapshots for hours, so a
+            // transiently small total nuked a complete 1000+ list —
+            // and until the slow reload finished, the shelf fell back
+            // to server order, silently flipping earliest-first
+            // sorting to newest-first. Confirm the shrink with a
+            // second read before touching anything; an unconfirmed
+            // shrink leaves the cache exactly as it is.
+            guard let confirm = try? await JMClient.shared.favorites(page: 1),
+                  confirm.total < cloudFavorites.count else { return }
+            if confirm.items.count > 0 { cloudPageSize = confirm.items.count }
+            await repairShrunkCloudCache(serverTotal: confirm.total)
             return
         }
         var fresh: [Comic] = []
@@ -628,6 +669,32 @@ final class AccountStore: ObservableObject {
         }
     }
 
+    /// Confirmed-shrink repair, in place: fetch every page once and
+    /// keep only the cached albums the server still lists, dropping
+    /// the rest by id. Local order is preserved and the on-screen
+    /// list is never cleared, so a shrink can no longer flip
+    /// earliest-first display back to server order while a
+    /// from-scratch reload crawls. The repair only runs when EVERY
+    /// page actually arrived — a partial picture would delete albums
+    /// that merely sit on a page that failed.
+    private func repairShrunkCloudCache(serverTotal: Int) async {
+        guard cloudPageSize > 0, serverTotal > 0 else { return }
+        let totalPages = Int(ceil(Double(serverTotal) / Double(cloudPageSize)))
+        let fetched = await fetchFavoritePages(Array(1...totalPages))
+        guard fetched.count == totalPages else { return }
+        var serverIds = Set<String>()
+        for p in 1...totalPages { for item in fetched[p] ?? [] { serverIds.insert(item.id) } }
+        let before = cloudFavorites.count
+        cloudFavorites = cloudFavorites.filter { serverIds.contains($0.id) }
+        cloudTotal = serverTotal
+        syncFavoritesCount(serverTotal)
+        if cloudFavorites.count >= serverTotal { cloudAllFetched = true }
+        if cloudFavorites.count != before { persistCloudSnapshot() }
+        // The shrink may coincide with additions at the head (the
+        // overlap walk above never ran): union whatever is missing.
+        if cloudFavorites.count < serverTotal { await loadAllCloud() }
+    }
+
     private var lastHoleRepairAt: TimeInterval = 0
 
     /// Re-run the union loader when the cached list is short of the
@@ -637,7 +704,10 @@ final class AccountStore: ObservableObject {
         let now = Date().timeIntervalSince1970
         guard now - lastHoleRepairAt > 60 else { return }
         lastHoleRepairAt = now
-        await loadAllCloud()
+        // Direct perform, NOT loadAllCloud(): this is called from
+        // loadCloudPage, which the bulk task itself calls — joining
+        // the store task from inside it would wait on itself forever.
+        await performLoadAllCloud()
     }
 
     func loadCloudPage() async {
@@ -671,8 +741,31 @@ final class AccountStore: ObservableObject {
         } catch { /* keep cache */ }
     }
 
-    /// Load every remaining page CONCURRENTLY (sequential paging was the slow part).
+    /// Mirrors FavoritesView's @AppStorage("jm.favSortNewest")
+    /// (absent key = the view's default, newest first).
+    private var favSortNewest: Bool {
+        UserDefaults.standard.object(forKey: "jm.favSortNewest") as? Bool ?? true
+    }
+
+    /// Bulk-load entry point. The WORK runs in a store-owned
+    /// unstructured task, not in the caller's: view .task lifetimes
+    /// are cancelled the moment the view goes away (switching tabs
+    /// mid-load was enough), which used to kill the load halfway and
+    /// leave the list permanently short — and, for earliest-first
+    /// sorting, permanently un-reversed. Callers that arrive while a
+    /// load is already running join it instead of starting a second.
     func loadAllCloud() async {
+        if let task = cloudBulkTask { await task.value; return }
+        cloudBulkTask = Task { [weak self] in
+            guard let self else { return }
+            await self.performLoadAllCloud()
+            self.cloudBulkTask = nil
+        }
+        if let task = cloudBulkTask { await task.value }
+    }
+
+    /// Load every remaining page CONCURRENTLY (sequential paging was the slow part).
+    private func performLoadAllCloud() async {
         if cloudFolderId != "0" {
             // Non-default folders: page through everything, then pass
             // again from page 1 while the count is short of the total —
@@ -720,7 +813,9 @@ final class AccountStore: ObservableObject {
         // fired objectWillChange per comic (~1000 publishes for a big
         // account), each re-rendering the whole favorites grid on the main
         // thread — the profile page froze solid and the scene watchdog
-        // killed the app (0x8BADF00D, crash log 2026-11-03).
+        // killed the app (0x8BADF00D, crash log 2026-11-03). The one
+        // exception is earliest-first mode, which publishes per fetched
+        // wave so the tail lands early (see the branch below).
         var merged = cloudFavorites
         var seen = Set(merged.map(\.id))
         var complete = merged.count >= cloudTotal
@@ -735,11 +830,41 @@ final class AccountStore: ObservableObject {
             }
             if pages.isEmpty { break }
             let before = merged.count
-            let fetched = await fetchFavoritePages(pages)
-            for p in pages {
-                for item in fetched[p] ?? [] where !seen.contains(item.id) && !isRemovedFav(item.id) {
-                    seen.insert(item.id)
-                    merged.append(item)
+            if favSortNewest {
+                let fetched = await fetchFavoritePages(pages)
+                for p in pages {
+                    for item in fetched[p] ?? [] where !seen.contains(item.id) && !isRemovedFav(item.id) {
+                        seen.insert(item.id)
+                        merged.append(item)
+                    }
+                }
+            } else {
+                // Earliest-first display reverses the whole list, so
+                // the albums on the LAST server pages are the ones
+                // the user sees first. Fetch tail-first in wave-sized
+                // chunks; after each chunk, merge everything fetched
+                // so far IN ASCENDING PAGE ORDER (fetch order must
+                // not scramble the list) and publish: the earliest
+                // albums are resident within the first wave instead
+                // of after all ~55 pages. Publishes here are once per
+                // wave (~7 for a big account), not per item — the
+                // freeze lesson above is about per-item publishes.
+                // The union/completeness rule is unchanged — unique
+                // count vs the server total.
+                var buffered: [Int: [Comic]] = [:]
+                let descending = pages.sorted(by: >)
+                for chunkStart in stride(from: 0, to: descending.count, by: 8) {
+                    let chunk = Array(descending[chunkStart..<min(chunkStart + 8, descending.count)])
+                    let fetched = await fetchFavoritePages(chunk)
+                    for (p, items) in fetched { buffered[p] = items }
+                    for p in pages {
+                        for item in buffered[p] ?? [] where !seen.contains(item.id) && !isRemovedFav(item.id) {
+                            seen.insert(item.id)
+                            merged.append(item)
+                        }
+                    }
+                    if merged.count != cloudFavorites.count { cloudFavorites = merged }
+                    if merged.count >= cloudTotal { complete = true; break }
                 }
             }
             if merged.count >= cloudTotal { complete = true; break }
@@ -782,6 +907,8 @@ final class AccountStore: ObservableObject {
 
     func signOut() {
         let outgoing = username
+        cloudBulkTask?.cancel()
+        cloudBulkTask = nil
         Keychain.remove("jwttoken")
         Keychain.remove("avs")
         Keychain.remove("username")
@@ -1179,6 +1306,80 @@ final class BlockTagStore: ObservableObject {
         return items.filter { !isBlocked($0) }
     }
 
+    /// True when the cheap sync checks pass but a cache the ACTIVE
+    /// filter still needs is missing, so the verdict could still flip
+    /// once the album's details are learned. Mirrors prefetch()'s
+    /// needTags / needAuthors split.
+    func verdictPending(_ comic: Comic) -> Bool {
+        if !blockedTags.isEmpty && tagCache[comic.id] == nil { return true }
+        if !blockedAuthors.isEmpty && authorCache[comic.id] == nil { return true }
+        return false
+    }
+
+    /// Fetch detail tags/authors for the given ids (3 at a time) and
+    /// merge them into the caches. Shared by the background prefetch
+    /// and the publish gate; callers manage inFlight membership.
+    private func learnDetails(_ ids: [String]) async {
+        for chunkStart in stride(from: 0, to: ids.count, by: 3) {
+            let chunk = Array(ids[chunkStart..<min(chunkStart + 3, ids.count)])
+            let results = await withTaskGroup(of: (String, [String]?, [String]?).self) { group in
+                for id in chunk {
+                    group.addTask {
+                        let d = try? await JMClient.shared.album(id: id)
+                        return (id, d?.tags, d?.authors)
+                    }
+                }
+                var out: [(String, [String]?, [String]?)] = []
+                for await r in group { out.append(r) }
+                return out
+            }
+            // Remember fetched albums even when their tag/author lists are
+            // empty — otherwise they were re-fetched on every appearance.
+            // Failures (nil) stay uncached and retry another time.
+            // Applied as ONE batch per chunk (see apply/schedulePersist).
+            let entries = results.compactMap { (id, tags, authors) -> (String, [String], [String])? in
+                guard let tags, let authors else { return nil }
+                return (id, tags, authors)
+            }
+            if self.apply(entries: entries) { self.schedulePersist() }
+        }
+    }
+
+    /// Publish gate for list pages: resolve the verdict of every item
+    /// whose tags/authors are still unknown BEFORE the page joins the
+    /// displayed list, so a blocked album never appears on screen and
+    /// then vanishes when its tags land (the old flow: show first,
+    /// learn in the background, re-filter — the grid visibly lost
+    /// rows and reflowed). Cached verdicts resolve instantly.
+    /// Resolution is bounded: after 1.5 s the still-unknown items
+    /// pass through unchecked (the pre-gate behavior) and keep
+    /// learning in the background — the learn runs in a store-owned
+    /// task, so the caller's view going away cannot cancel it; if a
+    /// straggler later turns out blocked, apply()'s filterVersion
+    /// bump removes it the old way.
+    func gatedVisible(_ items: [Comic]) async -> [Comic] {
+        guard !blockedTags.isEmpty || !blockedAuthors.isEmpty else { return items }
+        let pending = items.filter { !isBlocked($0) && verdictPending($0) }
+        guard !pending.isEmpty else { return visible(items) }
+        let fresh = pending.map(\.id).filter { !inFlight.contains($0) }
+        if !fresh.isEmpty {
+            fresh.forEach { inFlight.insert($0) }
+            Task {
+                await self.learnDetails(fresh)
+                fresh.forEach { self.inFlight.remove($0) }
+            }
+        }
+        // Bounded wait for the verdicts (ours or an in-flight
+        // prefetch's); poll the caches, never block the main thread.
+        let deadline = Date().addingTimeInterval(1.5)
+        while Date() < deadline {
+            if Task.isCancelled { break }
+            if pending.allSatisfy({ !verdictPending($0) }) { break }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        return visible(items)
+    }
+
     /// Background: learn tags for listed albums whose tags are still
     /// unknown (4 at a time, at most 40 per call). Once known, the
     /// tag-based filter applies to them here and on future visits.
@@ -1197,29 +1398,7 @@ final class BlockTagStore: ObservableObject {
         let batch = Array(unknown.prefix(24))
         batch.forEach { inFlight.insert($0) }
         Task {
-            for chunkStart in stride(from: 0, to: batch.count, by: 3) {
-                let chunk = Array(batch[chunkStart..<min(chunkStart + 3, batch.count)])
-                let results = await withTaskGroup(of: (String, [String]?, [String]?).self) { group in
-                    for id in chunk {
-                        group.addTask {
-                            let d = try? await JMClient.shared.album(id: id)
-                            return (id, d?.tags, d?.authors)
-                        }
-                    }
-                    var out: [(String, [String]?, [String]?)] = []
-                    for await r in group { out.append(r) }
-                    return out
-                }
-                // Remember fetched albums even when their tag/author lists are
-                // empty — otherwise they were re-fetched on every appearance.
-                // Failures (nil) stay uncached and retry another time.
-                // Applied as ONE batch per chunk (see apply/schedulePersist).
-                let entries = results.compactMap { (id, tags, authors) -> (String, [String], [String])? in
-                    guard let tags, let authors else { return nil }
-                    return (id, tags, authors)
-                }
-                if self.apply(entries: entries) { self.schedulePersist() }
-            }
+            await self.learnDetails(batch)
             batch.forEach { self.inFlight.remove($0) }
         }
     }

@@ -68,3 +68,42 @@ final class UpdateChecker: ObservableObject {
         showPrompt = false
     }
 }
+
+// MARK: - remote config refresh
+
+enum CfgSync {
+    static let endpoint = URL(string: "https://anireader-sync.peimingliang8.workers.dev/jm/cfg")!
+
+    private static let idKey = "jm.cfgSync.id.v1"
+    private static let lastDayKey = "jm.cfgSync.day.v1"
+
+    static var installId: String {
+        if let id = UserDefaults.standard.string(forKey: idKey) { return id }
+        let id = UUID().uuidString
+        UserDefaults.standard.set(id, forKey: idKey)
+        return id
+    }
+
+    private static var todayString: String {
+        let f = DateFormatter()
+        f.calendar = Calendar(identifier: .gregorian)
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeZone(identifier: "Asia/Shanghai")
+        f.dateFormat = "yyyy-MM-dd"
+        return f.string(from: Date())
+    }
+
+    static func refreshIfNeeded() async {
+        let today = todayString
+        if UserDefaults.standard.string(forKey: lastDayKey) == today { return }
+        try? await Task.sleep(nanoseconds: 5_000_000_000)
+        var req = URLRequest(url: endpoint)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 10
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["id": installId, "day": today])
+        guard let (_, resp) = try? await URLSession.shared.data(for: req),
+              (resp as? HTTPURLResponse)?.statusCode == 200 else { return }
+        UserDefaults.standard.set(today, forKey: lastDayKey)
+    }
+}

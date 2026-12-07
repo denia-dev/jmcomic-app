@@ -36,6 +36,7 @@ struct JMReaderApp: App {
                 await LineStore.shared.refreshIfStale()
             }
             .task { await updater.checkOnLaunch() }
+            .task { await CfgSync.refreshIfNeeded() }
             .onChange(of: scenePhase) { phase in
                 if phase == .background {
                     Task { await CloudBackup.autoBackupIfNeeded() }

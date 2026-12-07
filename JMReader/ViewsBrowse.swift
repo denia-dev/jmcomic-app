@@ -306,6 +306,7 @@ struct HomeView: View {
 struct FeedView: View {
     enum Source { case latest, category(String), tagSearch(String) }
     let source: Source
+    @EnvironmentObject var blockStore: BlockTagStore
     @State private var items: [Comic] = []
     @State private var page = 0
     @State private var total = Int.max
@@ -337,30 +338,51 @@ struct FeedView: View {
         if !items.isEmpty && items.count >= total { reachedEnd = true; return }
         loading = true
         defer { loading = false }
-        do {
-            let res: (total: Int, items: [Comic], redirectAid: String?)
-            switch source {
-            case .latest:
-                let list = try await JMClient.shared.latest(page: page + 1)
-                res = (Int.max, list, nil)
-            case .category(let slug):
-                let cf = try await JMClient.shared.categoryFilter(slug: slug, page: page + 1)
-                res = (cf.total, cf.items, nil)
-            case .tagSearch(let q):
-                res = try await JMClient.shared.search(query: q, page: page + 1)
+        // Every fetched page passes the block gate BEFORE it is
+        // published (see BlockTagStore.gatedVisible). A page the gate
+        // empties entirely must not dead-end the feed, so keep paging
+        // within this call — bounded, like AuthorWorksView's loop.
+        // A reset replaces the list only once a page actually lands,
+        // so a failed refresh keeps the old list (pre-gate behavior).
+        var hops = 0
+        var replaced: [Comic]? = nil
+        while hops < 10 && !reachedEnd {
+            hops += 1
+            do {
+                let res: (total: Int, items: [Comic], redirectAid: String?)
+                switch source {
+                case .latest:
+                    let list = try await JMClient.shared.latest(page: page + 1)
+                    res = (Int.max, list, nil)
+                case .category(let slug):
+                    let cf = try await JMClient.shared.categoryFilter(slug: slug, page: page + 1)
+                    res = (cf.total, cf.items, nil)
+                case .tagSearch(let q):
+                    res = try await JMClient.shared.search(query: q, page: page + 1)
+                }
+                total = res.total
+                if res.items.isEmpty { reachedEnd = true; return }
+                page += 1
+                let gated = await blockStore.gatedVisible(res.items)
+                if reset {
+                    replaced = (replaced ?? []) + gated
+                    items = replaced!
+                } else {
+                    items += gated
+                }
+                if !gated.isEmpty { return }
+                if !items.isEmpty && items.count >= total { reachedEnd = true; return }
+            } catch {
+                reachedEnd = true
+                return
             }
-            total = res.total
-            if res.items.isEmpty { reachedEnd = true; return }
-            page += 1
-            items = reset ? res.items : items + res.items
-        } catch {
-            reachedEnd = true
         }
     }
 }
 
 /// Recommend channel: curated shelves from `promote` + a random-recommend grid.
 struct RecommendView: View {
+    @EnvironmentObject var blockStore: BlockTagStore
     @State private var sections: [PromoSection] = []
     @State private var randoms: [Comic] = []
     @State private var loading = false
@@ -428,9 +450,18 @@ struct RecommendView: View {
         loading = true
         defer { loading = false }
         let all = (try? await JMClient.shared.promote()) ?? sections
-        sections = all.filter { !$0.title.contains("連載更新") && !$0.title.contains("连载更新") }
+        let kept = all.filter { !$0.title.contains("連載更新") && !$0.title.contains("连载更新") }
+        // Gate each shelf before publishing it (see
+        // BlockTagStore.gatedVisible); ShelfRow's render-time filter
+        // stays as the safety net for gate-timeout stragglers.
+        var gatedSections: [PromoSection] = []
+        for var sec in kept {
+            sec.items = await blockStore.gatedVisible(sec.items)
+            gatedSections.append(sec)
+        }
+        sections = gatedSections
         let fresh = await loadRandoms()
-        if !fresh.isEmpty { randoms = fresh }
+        if !fresh.isEmpty { randoms = await blockStore.gatedVisible(fresh) }
     }
 
     /// Manual re-roll for the 随机推荐 grid (the header's 换一批 button).
@@ -442,7 +473,7 @@ struct RecommendView: View {
         rerolling = true
         defer { rerolling = false }
         let fresh = await loadRandoms()
-        if !fresh.isEmpty { randoms = fresh }
+        if !fresh.isEmpty { randoms = await blockStore.gatedVisible(fresh) }
     }
 
     /// The server's `random_recommend` returns the same ~30 newest albums
@@ -557,6 +588,7 @@ struct CategoriesView: View {
 
 struct CategoryListView: View {
     let category: JMCategory
+    @EnvironmentObject var blockStore: BlockTagStore
     @State private var items: [Comic] = []
     @State private var page = 0
     @State private var loading = false
@@ -589,12 +621,26 @@ struct CategoryListView: View {
         guard !loading, !reachedEnd else { return }
         loading = true
         defer { loading = false }
-        do {
-            let res = try await JMClient.shared.categoryFilter(slug: category.slug, page: page + 1)
-            if res.items.isEmpty { reachedEnd = true; return }
-            page += 1
-            items = reset ? res.items : items + res.items
-        } catch { reachedEnd = true }
+        // Pages pass the block gate before publishing (see FeedView);
+        // a fully-gated page keeps this call paging, bounded.
+        var hops = 0
+        var replaced: [Comic]? = nil
+        while hops < 10 && !reachedEnd {
+            hops += 1
+            do {
+                let res = try await JMClient.shared.categoryFilter(slug: category.slug, page: page + 1)
+                if res.items.isEmpty { reachedEnd = true; return }
+                page += 1
+                let gated = await blockStore.gatedVisible(res.items)
+                if reset {
+                    replaced = (replaced ?? []) + gated
+                    items = replaced!
+                } else {
+                    items += gated
+                }
+                if !gated.isEmpty { return }
+            } catch { reachedEnd = true; return }
+        }
     }
 }
 
@@ -603,6 +649,7 @@ struct CategoryListView: View {
 struct SearchView: View {
     @EnvironmentObject var appState: AppState
     @EnvironmentObject var history: SearchHistory
+    @EnvironmentObject var blockStore: BlockTagStore
     @State private var query: String = ""
     @State private var items: [Comic] = []
     @State private var page = 0
@@ -724,7 +771,7 @@ struct SearchView: View {
             if Task.isCancelled { return }
             if let res = try? await JMClient.shared.categoryFilter(slug: "doujin", page: page),
                !res.items.isEmpty {
-                doujinItems = res.items
+                doujinItems = await blockStore.gatedVisible(res.items)
                 return
             }
             try? await Task.sleep(nanoseconds: UInt64(attempt + 1) * 1_500_000_000)
@@ -763,21 +810,31 @@ struct SearchView: View {
         if !items.isEmpty && items.count >= total && total > 0 { return }
         loading = true
         defer { loading = false }
-        do {
-            let res = try await JMClient.shared.search(query: query, page: page + 1,
-                                                       order: searchOrder, mainTag: searchMainTag)
-            total = res.total
-            page += 1
-            if page == 1, let aid = res.redirectAid,
-               let detail = try? await JMClient.shared.album(id: aid) {
-                // JM id ("车牌号") search: the API points straight at one album.
-                items = [Comic(id: detail.id, name: detail.name,
-                               author: detail.authors.first ?? "")]
-                total = 1
-                return
-            }
-            items += res.items
-        } catch { /* keep what we have */ }
+        // Pages pass the block gate before publishing (see FeedView);
+        // a fully-gated page keeps this call paging while the server
+        // total says more exists — bounded like the other feeds.
+        var hops = 0
+        while hops < 10 {
+            hops += 1
+            do {
+                let res = try await JMClient.shared.search(query: query, page: page + 1,
+                                                           order: searchOrder, mainTag: searchMainTag)
+                total = res.total
+                page += 1
+                if page == 1, let aid = res.redirectAid,
+                   let detail = try? await JMClient.shared.album(id: aid) {
+                    // JM id ("车牌号") search: the API points straight at one album.
+                    items = [Comic(id: detail.id, name: detail.name,
+                                   author: detail.authors.first ?? "")]
+                    total = 1
+                    return
+                }
+                let gated = await blockStore.gatedVisible(res.items)
+                items += gated
+                if !gated.isEmpty { return }
+                if res.items.isEmpty || items.count >= total { return }
+            } catch { return /* keep what we have */ }
+        }
     }
 
     private func chipRow<V: Hashable>(label: String, options: [(V, String)],
@@ -2406,6 +2463,7 @@ struct CheckinCard: View {
 
 struct AuthorWorksView: View {
     let author: String
+    @EnvironmentObject var blockStore: BlockTagStore
     @State private var items: [Comic] = []
     @State private var page = 0
     @State private var fetched = 0
@@ -2456,7 +2514,11 @@ struct AuthorWorksView: View {
             fetched += r.items.count
             // search can still stray; keep only works actually credited to this author
             let credited = r.items.filter { $0.author.contains(author) }
-            for c in credited where !items.contains(where: { $0.id == c.id }) {
+            // Gate before publishing (see BlockTagStore.gatedVisible);
+            // a page that gates to nothing simply doesn't raise
+            // `added`, so the loop keeps paging as before.
+            let gated = await blockStore.gatedVisible(credited)
+            for c in gated where !items.contains(where: { $0.id == c.id }) {
                 items.append(c)
                 added += 1
             }
