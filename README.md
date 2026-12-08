@@ -8,31 +8,21 @@
 
 <p align="center"><strong>简体中文</strong> | <a href="README.en.md">English</a></p>
 
-> 第三方客户端，与 JMComic 官方无关，仅供学习交流。使用需要 JMComic 账号（请先到官网注册），登录后收藏、历史与官网互通。
-
-## 为什么用它
-
-- **零广告**：没有开屏、横幅和弹窗，打开就是内容
-- **双端原生**：iOS（Swift）与 Android（Kotlin）各自原生实现，不是套壳
-- **云端同步**：登录后收藏、观看历史跟随账号，多设备互通
-- **网页版免安装**：装一个描述文件就能用，iOS 不签名也能看
+> 第三方客户端，与 JMComic 官方无关，仅供学习交流。使用需要 JMComic 账号（请先到官网注册），登录后收藏与官网互通。
 
 ## 功能
 
-- 首页推荐、猜你喜欢、分类浏览、搜索（类型 / 排序筛选，JM 编号直达）
-- 漫画阅读器：上下滚动，点按沉浸，下拉过渡切章，图片打乱自动还原，下一章预加载
-- 我的书架：导入本地漫画与小说（CBZ / ZIP / RAR / PDF / EPUB / TXT），本地阅读 + 最近阅读
-- 小说阅读器：滚动 / 翻页双模式，EPUB 插图按原位排版，实时页数
-- 登录、每日签到、云端收藏（多收藏夹）、观看历史、阅读统计
-- 下载离线看
-- 排行榜：首页频道，日榜 / 周榜 / 月榜
-- 备份与恢复：导出 / 导入备份文件，iOS 与 Android 还可直连 WebDAV，备份文件三端互通
-- 屏蔽标签与作者，列表自动过滤
-- 线路自动更新，可测速与手动切换
+- 首页推荐、分类浏览、搜索，JM 编号直达
+- 阅读器：上下滚动，点按沉浸，下拉切章，图片打乱自动还原
+- 本地书架：导入漫画与小说（CBZ / ZIP / RAR / PDF / EPUB / TXT）
+- 登录、每日签到、云端收藏（多收藏夹）、下载离线看
+- 排行榜（日榜 / 周榜 / 月榜）、评论区
+- 备份与恢复：文件导入导出 + WebDAV，三端互通
+- 屏蔽标签与作者，线路自动更新与切换
 
 ## 下载安装
 
-到 [Releases](https://github.com/denia-dev/jmcomic-app/releases/latest) 下载最新版，一个版本包含全部附件：
+到 [Releases](https://github.com/denia-dev/jmcomic-app/releases/latest) 下载最新版：
 
 | 平台 | 文件 | 装法 |
 | --- | --- | --- |
@@ -40,8 +30,6 @@
 | iOS（免签） | `JMReader.mobileconfig` | 安装描述文件后，从桌面图标打开网页版 |
 | Android | `JMReader-Android-….apk` | 直接安装（Android 8.0+） |
 
-网页版也可以直接在浏览器打开：https://my-modules.peimingliang8.workers.dev/jm/index.html
+网页版：https://my-modules.peimingliang8.workers.dev/jm/index.html
 
-## 版本历史
-
-见 [CHANGELOG.md](CHANGELOG.md)。
+版本历史见 [CHANGELOG.md](CHANGELOG.md)。
