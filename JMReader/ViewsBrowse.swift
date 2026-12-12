@@ -2343,6 +2343,7 @@ struct CheckinCard: View {
     @State private var loading = false
     @State private var checking = false
     @State private var notice: String?
+    @State private var expanded = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -2352,7 +2353,17 @@ struct CheckinCard: View {
                 Text("每日签到").font(.headline)
                 Spacer()
                 if let info {
-                    Text(info.eventName).font(.caption).foregroundColor(.secondary)
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.25)) { expanded.toggle() }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text("本月已签 \(info.signedCount) 天 · \(info.eventName)")
+                                .font(.caption).foregroundColor(.secondary)
+                            Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                                .font(.caption2.weight(.semibold)).foregroundColor(.secondary)
+                        }
+                    }
+                    .buttonStyle(.plain)
                 }
             }
             if !account.isLoggedIn {
@@ -2360,12 +2371,8 @@ struct CheckinCard: View {
             } else if let info {
                 calendar(info)
                 HStack(alignment: .center, spacing: 10) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("本月已签 \(info.signedCount) 天 · 进度 \(info.progress)")
-                            .font(.caption).foregroundColor(.secondary)
-                        Text("连签3天 +\(info.threeCoin) 金币 · 连签7天 +\(info.sevenCoin) 金币 · 补签 \(info.makeupUsed)/\(info.makeupLimit)")
-                            .font(.caption2).foregroundColor(.secondary)
-                    }
+                    Text("连签3天 +\(info.threeCoin) 金币 · 连签7天 +\(info.sevenCoin) 金币 · 补签 \(info.makeupUsed)/\(info.makeupLimit)")
+                        .font(.caption2).foregroundColor(.secondary)
                     Spacer()
                     if info.todaySigned {
                         Label("今日已签", systemImage: "checkmark.circle.fill")
@@ -2401,15 +2408,30 @@ struct CheckinCard: View {
         .task(id: account.username) { await load() }
     }
 
+    /// Collapsed (default) shows only the week containing today; tapping
+    /// the header expands to the full month.
     private func calendar(_ info: DailyInfo) -> some View {
-        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 5), count: 7), spacing: 5) {
-            ForEach(info.weeks.flatMap { $0 }) { day in
-                dayCell(day, today: day.date == info.todayString)
+        Group {
+            if expanded {
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 5), count: 7), spacing: 5) {
+                    ForEach(info.weeks.flatMap { $0 }) { day in
+                        dayCell(day, today: day.date == info.todayString)
+                    }
+                }
+            } else {
+                let week = info.weeks.first { $0.contains { $0.date == info.todayString } }
+                    ?? info.weeks.first ?? []
+                HStack(spacing: 6) {
+                    ForEach(week) { day in
+                        dayCell(day, today: day.date == info.todayString, size: 40)
+                    }
+                    Spacer(minLength: 0)
+                }
             }
         }
     }
 
-    private func dayCell(_ day: DailyDay, today: Bool) -> some View {
+    private func dayCell(_ day: DailyDay, today: Bool, size: CGFloat? = nil) -> some View {
         ZStack(alignment: .topTrailing) {
             ZStack {
                 Circle()
@@ -2432,7 +2454,8 @@ struct CheckinCard: View {
                     .offset(x: 2, y: -2)
             }
         }
-        .frame(maxWidth: .infinity)
+        .frame(width: size, height: size)
+        .frame(maxWidth: size == nil ? .infinity : nil)
         .aspectRatio(1, contentMode: .fit)
     }
 
