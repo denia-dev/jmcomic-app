@@ -188,6 +188,9 @@ struct HomeView: View {
     @EnvironmentObject var account: AccountStore
     @State private var cats: [JMCategory] = []
     @State private var channel: HomeChannel = .recommend
+    /// Home content source: "jm" (default) or "wnacg" （紳士漫畫 second source).
+    /// Any non-JM value shows the wnacg source.
+    @AppStorage("home.source") private var homeSource = "jm"
 
     private var channels: [HomeChannel] {
         [.recommend, .latest, .ai, .ranking] + cats.map { .category($0) }
@@ -197,6 +200,10 @@ struct HomeView: View {
         NavigationStack {
             VStack(spacing: 0) {
                 header
+                sourcePicker
+                if homeSource != "jm" {
+                    WnacgHomeView()
+                } else {
                 channelStrip
                 Group {
                     switch channel {
@@ -213,6 +220,7 @@ struct HomeView: View {
                     }
                 }
                 .id(channel.id)
+                }
             }
             .toolbar(.hidden, for: .navigationBar)
                                     .withDestinations()
@@ -222,6 +230,15 @@ struct HomeView: View {
                 if let list = try? await JMClient.shared.categories() { cats = list }
             }
         }
+    }
+
+    private var sourcePicker: some View {
+        Picker("来源", selection: $homeSource) {
+            Text("JM").tag("jm")
+            Text("紳士").tag("wnacg")
+        }
+        .pickerStyle(.segmented)
+        .padding(.horizontal, 14).padding(.bottom, 8)
     }
 
     private var greeting: String {
