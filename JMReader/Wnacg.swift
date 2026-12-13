@@ -52,7 +52,7 @@ struct WnacgHistoryEntry: Codable, Identifiable {
 }
 
 struct WnacgCategory: Identifiable, Equatable {
-    var cateID: Int?         // nil = latest (全部)
+    var cateID: Int?         // nil = latest (全部), -1 = 排行榜
     var name: String
     var id: String { cateID.map(String.init) ?? "all" }
 }
@@ -155,6 +155,12 @@ final class WnacgClient {
 
     func latest(page: Int) async throws -> [WnacgComic] {
         let html = try await fetch("\(base)/albums-index-page-\(page).html")
+        return Self.parseList(html)
+    }
+
+    func ranking(page: Int) async throws -> [WnacgComic] {
+        let suffix = page > 1 ? "-page-\(page)" : ""
+        let html = try await fetch("\(base)/albums-favorite_ranking\(suffix).html")
         return Self.parseList(html)
     }
 
@@ -369,11 +375,14 @@ struct WnacgHomeView: View {
     @State private var showFavourites = false
     @State private var showHistory = false
     @State private var selectedCategory = WnacgHomeView.categories[0]
+    @State private var startPage = 1
+    @State private var shuffleSeed = 0
 
     // Verified cate ids (2026-12-13). The 6/9/13/17 and 7/10/14/18 groups
     // repeat these names under other sections; left out to avoid confusion.
     static let categories: [WnacgCategory] = [
         WnacgCategory(cateID: nil, name: "全部"),
+        WnacgCategory(cateID: -1, name: "排行榜"),
         WnacgCategory(cateID: 1, name: "漢化"),
         WnacgCategory(cateID: 12, name: "日語"),
         WnacgCategory(cateID: 16, name: "English"),
@@ -390,12 +399,15 @@ struct WnacgHomeView: View {
                 entryRow
                 categoryChips
                 WnacgPagedGrid(fetchPage: { page in
+                    if selectedCategory.cateID == -1 {
+                        return try await WnacgClient.shared.ranking(page: page)
+                    }
                     if let cateID = selectedCategory.cateID {
                         return try await WnacgClient.shared.category(cateID: cateID, page: page)
                     }
                     return try await WnacgClient.shared.latest(page: page)
-                })
-                .id(selectedCategory.id)
+                }, startPage: startPage)
+                .id("\(selectedCategory.id)-\(startPage)-\(shuffleSeed)")
             }
         }
         .navigationDestination(isPresented: Binding(
@@ -412,11 +424,12 @@ struct WnacgHomeView: View {
     }
 
     private var categoryChips: some View {
+        HStack(spacing: 8) {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 ForEach(Self.categories) { cate in
                     let selected = cate == selectedCategory
-                    Button { selectedCategory = cate } label: {
+                    Button { selectedCategory = cate; startPage = 1 } label: {
                         Text(cate.name)
                             .font(.subheadline.weight(selected ? .semibold : .regular))
                             .foregroundColor(selected ? .white : .primary)
@@ -428,7 +441,21 @@ struct WnacgHomeView: View {
                     .buttonStyle(.plain)
                 }
             }
-            .padding(.horizontal, 14)
+            .padding(.leading, 14)
+        }
+        Button {
+            startPage = Int.random(in: 2...200)
+            shuffleSeed += 1
+        } label: {
+            Label("换一批", systemImage: "arrow.triangle.2.circlepath")
+                .font(.subheadline.weight(.medium))
+                .foregroundColor(accentPink)
+                .padding(.horizontal, 12).padding(.vertical, 7)
+                .background(accentPink.opacity(0.12))
+                .cornerRadius(999)
+        }
+        .buttonStyle(.plain)
+        .padding(.trailing, 14)
         }
         .padding(.bottom, 6)
     }
@@ -572,8 +599,9 @@ struct WnacgHistoryView: View {
 
 struct WnacgPagedGrid: View {
     let fetchPage: (Int) async throws -> [WnacgComic]
+    var startPage: Int = 1
     @State private var items: [WnacgComic] = []
-    @State private var page = 0
+    @State private var page: Int? = nil
     @State private var loading = false
     @State private var ended = false
     @State private var loadFailed = false
@@ -602,14 +630,30 @@ struct WnacgPagedGrid: View {
         if loading || ended { return }
         loading = true
         loadFailed = false
+        let target = page.map { $0 + 1 } ?? startPage
         do {
-            let next = try await fetchPage(page + 1)
+            let next = try await fetchPage(target)
             let known = Set(items.map(\.aid))
             let fresh = next.filter { !known.contains($0.aid) }
-            if fresh.isEmpty { ended = true }
+            if fresh.isEmpty {
+                // 换一批跳到不存在的页码：退到更小页码重试。
+                if items.isEmpty && target > 1 {
+                    page = max(1, target / 2) - 1
+                    loading = false
+                    await loadNext()
+                    return
+                }
+                ended = true
+            }
             items += fresh
-            page += 1
+            page = target
         } catch {
+            if items.isEmpty && target > 1 {
+                page = max(1, target / 2) - 1
+                loading = false
+                await loadNext()
+                return
+            }
             loadFailed = true
         }
         loading = false

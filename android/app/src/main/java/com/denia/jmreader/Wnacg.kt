@@ -22,6 +22,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -206,6 +207,11 @@ object WnacgClient {
     suspend fun latest(page: Int): List<WnacgComic> =
         parseList(fetch("$BASE/albums-index-page-$page.html"))
 
+    suspend fun ranking(page: Int): List<WnacgComic> {
+        val suffix = if (page > 1) "-page-$page" else ""
+        return parseList(fetch("$BASE/albums-favorite_ranking$suffix.html"))
+    }
+
     suspend fun category(cateId: Int, page: Int): List<WnacgComic> {
         val suffix = if (page > 1) "-page-$page" else ""
         return parseList(fetch("$BASE/albums-index-cate-$cateId$suffix.html"))
@@ -339,6 +345,7 @@ fun WnacgHomeScreen(router: Router) {
     val categories = remember {
         listOf(
             WnacgCategory(null, "全部"),
+            WnacgCategory(-1, "排行榜"),
             WnacgCategory(1, "漢化"),
             WnacgCategory(12, "日語"),
             WnacgCategory(16, "English"),
@@ -349,6 +356,8 @@ fun WnacgHomeScreen(router: Router) {
         )
     }
     var selected by remember { mutableIntStateOf(0) }
+    var startPage by remember { mutableIntStateOf(1) }
+    var shuffleSeed by remember { mutableIntStateOf(0) }
     val cate = categories[selected]
 
     Column(Modifier.fillMaxSize()) {
@@ -410,8 +419,10 @@ fun WnacgHomeScreen(router: Router) {
         }
         Spacer(Modifier.height(10.dp))
         // Category chips, horizontally scrollable, pink selected state.
-        LazyRow(contentPadding = PaddingValues(horizontal = 12.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+        LazyRow(contentPadding = PaddingValues(start = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.weight(1f)) {
             items(categories.indices.toList()) { i ->
                 val sel = i == selected
                 Surface(
@@ -419,7 +430,7 @@ fun WnacgHomeScreen(router: Router) {
                     color = if (sel) Pink else MaterialTheme.colorScheme.surface,
                     border = if (sel) null else androidx.compose.foundation.BorderStroke(
                         1.dp, MaterialTheme.colorScheme.outlineVariant),
-                    modifier = Modifier.clickable { selected = i },
+                    modifier = Modifier.clickable { selected = i; startPage = 1 },
                 ) {
                     Text(categories[i].name, fontSize = 13.sp,
                         fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
@@ -428,13 +439,30 @@ fun WnacgHomeScreen(router: Router) {
                 }
             }
         }
+        Surface(shape = RoundedCornerShape(50), color = Pink.copy(alpha = 0.12f),
+            modifier = Modifier.padding(end = 12.dp).clickable {
+                startPage = (2..200).random(); shuffleSeed++
+            }) {
+            Row(Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Default.Refresh, contentDescription = "换一批",
+                    tint = Pink, modifier = Modifier.size(15.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("换一批", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = Pink)
+            }
+        }
+        }
         WnacgPagedGrid(
             loader = { page ->
-                if (cate.cateId != null) WnacgClient.category(cate.cateId, page)
-                else WnacgClient.latest(page)
+                when {
+                    cate.cateId == -1 -> WnacgClient.ranking(page)
+                    cate.cateId != null -> WnacgClient.category(cate.cateId, page)
+                    else -> WnacgClient.latest(page)
+                }
             },
             router = router,
-            key = "wnacg-home-${cate.cateId ?: "all"}",
+            key = "wnacg-home-${cate.cateId ?: "all"}-$startPage-$shuffleSeed",
+            startPage = startPage,
         )
     }
 }
@@ -442,9 +470,10 @@ fun WnacgHomeScreen(router: Router) {
 // MARK: paged grid (category / tag / search / home share this)
 
 @Composable
-fun WnacgPagedGrid(loader: suspend (Int) -> List<WnacgComic>, router: Router, key: Any) {
+fun WnacgPagedGrid(loader: suspend (Int) -> List<WnacgComic>, router: Router, key: Any,
+                   startPage: Int = 1) {
     var items by remember(key) { mutableStateOf<List<WnacgComic>>(emptyList()) }
-    var page by remember(key) { mutableIntStateOf(0) }
+    var page by remember(key) { mutableIntStateOf(startPage - 1) }
     var loading by remember(key) { mutableStateOf(false) }
     var ended by remember(key) { mutableStateOf(false) }
     var error by remember(key) { mutableStateOf<String?>(null) }
@@ -455,15 +484,33 @@ fun WnacgPagedGrid(loader: suspend (Int) -> List<WnacgComic>, router: Router, ke
         if (loading || ended) return
         loading = true
         error = null
+        val target = page + 1
         try {
-            val next = loader(page + 1)
+            val next = loader(target)
             val known = items.mapTo(HashSet()) { it.aid }
             val fresh = next.filter { it.aid !in known }
-            if (fresh.isEmpty()) ended = true
+            if (fresh.isEmpty()) {
+                // 换一批跳到不存在的页码：退到更小页码重试。
+                if (items.isEmpty() && target > 1) {
+                    page = maxOf(1, target / 2) - 1
+                    loading = false
+                    loadNext()
+                    return
+                }
+                ended = true
+            }
             items = items + fresh
-            page += 1
+            page = target
         } catch (e: CancellationException) { throw e }
-        catch (e: Exception) { error = e.message ?: "加载失败" }
+        catch (e: Exception) {
+            if (items.isEmpty() && target > 1) {
+                page = maxOf(1, target / 2) - 1
+                loading = false
+                loadNext()
+                return
+            }
+            error = e.message ?: "加载失败"
+        }
         loading = false
     }
     LaunchedEffect(key) { if (items.isEmpty()) loadNext() }
