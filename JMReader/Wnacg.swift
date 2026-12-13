@@ -871,6 +871,7 @@ struct WnacgReaderView: View {
             }
         }
         .statusBarHidden(!chromeVisible)
+        .swipeAnywhereBack { dismiss() }
         .task { if urls.isEmpty { await load() } }
     }
 
