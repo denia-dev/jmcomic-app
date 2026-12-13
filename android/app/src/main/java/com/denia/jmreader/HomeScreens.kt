@@ -125,6 +125,38 @@ private data class Channel(val name: String, val slug: String?) // slug null: �
 
 @Composable
 fun HomeScreen(router: Router, goProfile: () -> Unit, goSearch: () -> Unit = {}) {
+    Column(Modifier.fillMaxSize()) {
+        // Source switch: JM / 紳士 (persisted, mirrors the iOS home tab).
+        Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.Center) {
+            Surface(shape = RoundedCornerShape(50),
+                color = MaterialTheme.colorScheme.surfaceVariant) {
+                Row(Modifier.padding(3.dp)) {
+                    listOf("jm" to "JM", "wnacg" to "紳士").forEach { (value, label) ->
+                        val sel = Settings.homeSource == value
+                        Surface(shape = RoundedCornerShape(50),
+                            color = if (sel) Pink else Color.Transparent,
+                            modifier = Modifier.clickable { Settings.updateHomeSource(value) }) {
+                            Text(label, fontSize = 13.sp,
+                                fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (sel) Color.White
+                                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 22.dp, vertical = 6.dp))
+                        }
+                    }
+                }
+            }
+        }
+        if (Settings.homeSource != "jm") {
+            WnacgHomeScreen(router)
+        } else {
+            JmHomeContent(router, goProfile, goSearch)
+        }
+    }
+}
+
+@Composable
+fun JmHomeContent(router: Router, goProfile: () -> Unit, goSearch: () -> Unit = {}) {
     var categories by remember { mutableStateOf<List<JmApi.Category>>(emptyList()) }
     LaunchedEffect(Unit) { try { categories = JmApi.categories() } catch (e: Exception) {} }
     val channels = remember(categories) {

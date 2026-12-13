@@ -13,6 +13,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -218,66 +221,110 @@ fun CheckinCard(account: AccountStore) {
             } catch (e: Exception) { /* manual button remains available */ }
         }
     }
-    IosCard(radius = 18.dp, modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
-        Column(Modifier.padding(16.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("每日签到", fontWeight = FontWeight.Bold)
-                Spacer(Modifier.width(8.dp))
-                Text(d.optString("event_name"), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Spacer(Modifier.weight(1f))
-                Button(onClick = {
-                    if (todaySigned || busy) return@Button
-                    busy = true
-                    scope.launch {
-                        try {
-                            val r = JmApi.dailyCheck(account.userId, dailyId)
-                            note = r.optString("msg").ifEmpty { "签到成功" }
-                            reload()
-                        } catch (e: Exception) { note = e.message }
-                        busy = false
+    // iOS layout (build 94): collapsed shows only the week containing
+    // today; tapping the header expands to the full month.
+    var expanded by remember { mutableStateOf(false) }
+    val weeks: List<List<JSONObject?>> = if (record == null) emptyList() else
+        (0 until record.length()).map { w ->
+            val week = record.optJSONArray(w)
+            if (week == null) emptyList()
+            else (0 until week.length()).map { i -> week.optJSONObject(i) }
+        }
+    val signedCount = weeks.flatten().count { it?.optBoolean("signed") == true }
+    val currentWeek = weeks.firstOrNull { week ->
+        week.any { it?.optString("date") == todayStr }
+    } ?: weeks.firstOrNull() ?: emptyList()
+
+    @Composable
+    fun DayCell(day: JSONObject?, modifier: Modifier = Modifier) {
+        Box(modifier.aspectRatio(1f), contentAlignment = Alignment.Center) {
+            if (day != null) {
+                val signed = if (day.isNull("signed")) null else day.optBoolean("signed")
+                val isToday = day.optString("date") == todayStr
+                Surface(shape = CircleShape,
+                    color = when {
+                        signed == true -> Pink
+                        isToday -> Pink.copy(alpha = 0.15f)
+                        else -> MaterialTheme.colorScheme.surfaceVariant
+                    },
+                    border = if (isToday && signed != true)
+                        androidx.compose.foundation.BorderStroke(1.5.dp, Pink) else null,
+                    modifier = Modifier.fillMaxSize()) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Text(
+                            if (signed == true) "✓" else day.optString("date").trimStart('0'),
+                            fontSize = 11.sp,
+                            fontWeight = if (isToday) FontWeight.Bold else FontWeight.Normal,
+                            color = when {
+                                signed == true -> Color.White
+                                signed == false && !isToday ->
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                else -> MaterialTheme.colorScheme.onSurface
+                            })
                     }
-                }, enabled = !todaySigned && !busy,
-                    colors = ButtonDefaults.buttonColors(containerColor = Pink),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp)) {
-                    Text(if (todaySigned) "已签到" else "签到", color = Color.White, fontSize = 13.sp)
+                }
+                if (day.optBoolean("bonus")) {
+                    Text("★", fontSize = 7.sp, color = Color(0xFFFFC107),
+                        modifier = Modifier.align(Alignment.TopEnd))
                 }
             }
-            Text("连签 3 天 +${d.optString("three_days_coin")} 金币 · 7 天 +${d.optString("seven_days_coin")} 金币 · 补签 ${d.optString("makeup_used")}/${d.optString("makeup_limit")}",
-                fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(vertical = 6.dp))
-            if (record != null) {
+        }
+    }
+
+    IosCard(radius = 18.dp, modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+        Column(Modifier.padding(16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth().clickable { expanded = !expanded }) {
+                Text("每日签到", fontWeight = FontWeight.Bold)
+                Spacer(Modifier.weight(1f))
+                Text("本月已签 $signedCount 天 · ${d.optString("event_name")}",
+                    fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Icon(if (expanded) Icons.Default.KeyboardArrowUp
+                     else Icons.Default.KeyboardArrowDown,
+                    contentDescription = if (expanded) "收起" else "展开整月",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp))
+            }
+            Spacer(Modifier.height(12.dp))
+            if (expanded) {
                 Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                    for (w in 0 until record.length()) {
-                        val week = record.optJSONArray(w) ?: continue
+                    weeks.forEach { week ->
                         Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                            for (i in 0 until week.length()) {
-                                val day = week.optJSONObject(i)
-                                Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
-                                    if (day == null) { Text("") } else {
-                                        val signed = if (day.isNull("signed")) null else day.optBoolean("signed")
-                                        val isToday = day.optString("date") == todayStr
-                                        Surface(shape = RoundedCornerShape(8.dp),
-                                            color = when {
-                                                signed == true -> Pink
-                                                isToday -> MaterialTheme.colorScheme.surface
-                                                else -> Color.Transparent
-                                            },
-                                            border = if (isToday && signed != true) androidx.compose.foundation.BorderStroke(1.5.dp, Pink) else null,
-                                            modifier = Modifier.size(30.dp)) {
-                                            Box(contentAlignment = Alignment.Center) {
-                                                Text(
-                                                    when {
-                                                        day.optBoolean("bonus") -> "★"
-                                                        signed == true -> "✓"
-                                                        else -> day.optString("date").trimStart('0')
-                                                    },
-                                                    fontSize = 11.sp,
-                                                    color = if (signed == true) Color.White else MaterialTheme.colorScheme.onSurface)
-                                            }
-                                        }
-                                    }
-                                }
-                            }
+                            week.forEach { day -> DayCell(day, Modifier.weight(1f)) }
+                            repeat(7 - week.size) { Spacer(Modifier.weight(1f)) }
                         }
+                    }
+                }
+            } else {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    currentWeek.forEach { day -> DayCell(day, Modifier.size(40.dp)) }
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("连签3天 +${d.optString("three_days_coin")} 金币 · 连签7天 +${d.optString("seven_days_coin")} 金币 · 补签 ${d.optString("makeup_used")}/${d.optString("makeup_limit")}",
+                    fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f))
+                if (todaySigned) {
+                    Text("✓ 今日已签", fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                } else {
+                    Button(onClick = {
+                        if (busy) return@Button
+                        busy = true
+                        scope.launch {
+                            try {
+                                val r = JmApi.dailyCheck(account.userId, dailyId)
+                                note = r.optString("msg").ifEmpty { "签到成功" }
+                                reload()
+                            } catch (e: Exception) { note = e.message }
+                            busy = false
+                        }
+                    }, enabled = !busy,
+                        colors = ButtonDefaults.buttonColors(containerColor = Pink),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp)) {
+                        Text("立即签到", color = Color.White, fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold)
                     }
                 }
             }
@@ -331,9 +378,19 @@ fun FavoritesSection(router: Router, account: AccountStore, library: LibraryStor
                 // truncated big collections to 300 items.
                 var all = first.filter { !RemovedFavs.contains(it.id) }
                 cloud = all
+                // "Seen" counts RAW server items, including ones local
+                // rules filter out of `all` (locally removed favorites
+                // the server cannot delete): completeness must never
+                // wait on the filtered count reaching the server
+                // total — with tombstones in the list it never would,
+                // and the earliest-first sort would never engage.
+                // Complete = the pass drained (an empty page, or every
+                // server item seen) without a failed page.
+                var seen = first.size
+                var drained = seen >= total
                 var page = 2
                 var incomplete = false
-                while (all.size < total && page <= 100) {
+                while (!drained && page <= 100) {
                     var more: List<JmApi.Album>? = null
                     for (attempt in 0..1) {
                         try { more = JmApi.favorites(page, folderId).second; break }
@@ -342,12 +399,14 @@ fun FavoritesSection(router: Router, account: AccountStore, library: LibraryStor
                         }
                     }
                     val m = more ?: break
-                    if (m.isEmpty()) break
+                    if (m.isEmpty()) { drained = true; break }
+                    seen += m.size
                     all = all + m.filter { !RemovedFavs.contains(it.id) }
                     cloud = all
                     page++
+                    if (seen >= total) drained = true
                 }
-                cloudComplete = all.size >= total
+                cloudComplete = drained && !incomplete
                 if (incomplete) msg = "部分收藏没加载完，点「云端」标签可继续重试"
             } catch (e: Exception) { msg = "云端收藏加载失败，点「云端」标签可重试" }
         }

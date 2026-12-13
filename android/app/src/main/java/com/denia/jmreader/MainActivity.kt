@@ -93,6 +93,7 @@ fun JmApp(externalPdf: android.net.Uri? = null, onExternalPdfDone: () -> Unit = 
     remember { BlockTags.init(context); ReadingStats.init(context); RemovedFavs.init(context); ReadHistory.init(context); LocalBooks.init(context) }
     remember { Lines.init(context) }
     remember { Settings.init(context) }
+    remember { WnacgStore.init(context) }
     remember { FolderRegistry.init(context) }
     LaunchedEffect(Unit) {
         JmApi.imgHost = Lines.currentImgHost()
@@ -162,6 +163,11 @@ fun JmApp(externalPdf: android.net.Uri? = null, onExternalPdfDone: () -> Unit = 
                         SettingsDest -> SettingsScreen(router, account)
                         LinesDest -> LinesScreen(router)
                         BackupDest -> BackupScreen(router, library, history)
+                        is WnacgDetailDest -> WnacgDetailScreen(top, router)
+                        is WnacgReaderDest -> WnacgReaderScreen(top, router)
+                        is WnacgListDest -> WnacgListScreen(top, router)
+                        WnacgFavouritesDest -> WnacgFavouritesScreen(router)
+                        WnacgHistoryDest -> WnacgHistoryScreen(router)
                     }
                 }
             }
