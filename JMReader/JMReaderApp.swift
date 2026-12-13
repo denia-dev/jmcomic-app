@@ -52,7 +52,7 @@ struct JMReaderApp: App {
                 Button("忽略此版本") { updater.ignoreCurrent() }
                 Button("稍后", role: .cancel) { updater.showPrompt = false }
             } message: {
-                Text("当前版本 v\(updater.currentVersion)，新版本已发布。点「去更新」打开下载页，下载后重新签名安装即可。")
+                Text(updater.promptMessage)
             }
             .environmentObject(appState)
             .environmentObject(library)

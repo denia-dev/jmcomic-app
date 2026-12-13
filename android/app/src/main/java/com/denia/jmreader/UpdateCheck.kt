@@ -28,6 +28,9 @@ object UpdateCheck {
         private set
     var latestUrl by mutableStateOf<String?>(null)
         private set
+    /** Release notes (the release `body`), markdown stripped, capped. */
+    var latestNotes by mutableStateOf<String?>(null)
+        private set
     var checking by mutableStateOf(false)
         private set
     var showPrompt by mutableStateOf(false)
@@ -81,6 +84,7 @@ object UpdateCheck {
             prefs.edit().putLong("lastCheck", System.currentTimeMillis()).apply()
             latestVersion = tag.removePrefix("v")
             latestUrl = url
+            latestNotes = cleanNotes(obj.optString("body"))
             if (isUpdate(currentVersion(context))) {
                 val ignored = prefs.getString("ignored", null)
                 if (manual || ignored != latestVersion) showPrompt = true
@@ -90,6 +94,41 @@ object UpdateCheck {
         } finally {
             checking = false
         }
+    }
+
+    /** Alert body: version line, then the release notes when present. */
+    fun promptMessage(context: Context): String {
+        val head = "当前版本 v${currentVersion(context)}，新版本 v${latestVersion ?: ""} 已发布。"
+        val notes = latestNotes
+        return if (notes.isNullOrEmpty()) {
+            head + "点「去更新」打开下载页，下载新版 APK 覆盖安装即可。"
+        } else {
+            head + "\n\n更新内容：\n" + notes
+        }
+    }
+
+    /** Strip the markdown that shows up in release bodies (headings,
+     *  emphasis, links, list markers) and cap the length for the dialog. */
+    fun cleanNotes(raw: String): String? {
+        if (raw.isEmpty() || raw == "null") return null
+        var s = raw
+        s = s.replace(Regex("!\\[([^\\]]*)\\]\\([^)]*\\)"), "$1")
+        s = s.replace(Regex("\\[([^\\]]*)\\]\\([^)]*\\)"), "$1")
+        s = s.replace(Regex("https?://\\S+"), "")
+        val lines = s.lines().mapNotNull { rawLine ->
+            var line = rawLine.trim()
+            while (line.startsWith("#") || line.startsWith(">")) {
+                line = line.drop(1).trim()
+            }
+            if (line.startsWith("- ") || line.startsWith("* ") || line.startsWith("+ ")) {
+                line = "· " + line.drop(2)
+            }
+            line = line.replace("**", "").replace("__", "").replace("`", "")
+            line.ifEmpty { null }
+        }
+        var out = lines.joinToString("\n")
+        if (out.length > 300) out = out.take(300) + "…"
+        return out.ifEmpty { null }
     }
 
     fun ignore(context: Context) {
@@ -115,7 +154,7 @@ fun UpdatePromptDialog(context: Context) {
         onDismissRequest = { UpdateCheck.showPrompt = false },
         title = { Text("有新版本 v${UpdateCheck.latestVersion ?: ""}") },
         text = {
-            Text("当前版本 v${UpdateCheck.currentVersion(context)}，新版本已发布。点「去更新」打开下载页，下载新版 APK 覆盖安装即可。")
+            Text(UpdateCheck.promptMessage(context))
         },
         confirmButton = {
             TextButton(onClick = { UpdateCheck.openRelease(context) }) { Text("去更新") }

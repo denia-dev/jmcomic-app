@@ -13,8 +13,50 @@ import SwiftUI
 final class UpdateChecker: ObservableObject {
     @Published private(set) var latestVersion: String?
     @Published private(set) var latestURL: URL?
+    /// Release notes (the release `body`), markdown stripped, capped.
+    @Published private(set) var latestNotes: String?
     @Published private(set) var checking = false
     @Published var showPrompt = false
+
+    /// Alert body: version line, then the release notes when present.
+    var promptMessage: String {
+        let head = "当前版本 v\(currentVersion)，新版本 v\(latestVersion ?? "") 已发布。"
+        guard let notes = latestNotes, !notes.isEmpty else {
+            return head + "点「去更新」打开下载页，下载后重新签名安装即可。"
+        }
+        return head + "\n\n更新内容：\n" + notes
+    }
+
+    /// Strip the markdown that shows up in release bodies (headings,
+    /// emphasis, links, list markers) and cap the length for the alert.
+    static func cleanNotes(_ raw: String) -> String? {
+        var s = raw
+        // [text](url) -> text ; ![alt](url) -> alt
+        s = s.replacingOccurrences(of: "!\\[([^\\]]*)\\]\\([^)]*\\)", with: "$1",
+                                   options: .regularExpression)
+        s = s.replacingOccurrences(of: "\\[([^\\]]*)\\]\\([^)]*\\)", with: "$1",
+                                   options: .regularExpression)
+        // bare URLs
+        s = s.replacingOccurrences(of: "https?://\\S+", with: "",
+                                   options: .regularExpression)
+        var lines: [String] = []
+        for var line in s.components(separatedBy: .newlines) {
+            line = line.trimmingCharacters(in: .whitespaces)
+            while line.hasPrefix("#") || line.hasPrefix(">") {
+                line = String(line.dropFirst()).trimmingCharacters(in: .whitespaces)
+            }
+            if line.hasPrefix("- ") || line.hasPrefix("* ") || line.hasPrefix("+ ") {
+                line = "· " + String(line.dropFirst(2))
+            }
+            line = line.replacingOccurrences(of: "**", with: "")
+                .replacingOccurrences(of: "__", with: "")
+                .replacingOccurrences(of: "`", with: "")
+            if !line.isEmpty { lines.append(line) }
+        }
+        var out = lines.joined(separator: "\n")
+        if out.count > 300 { out = String(out.prefix(300)) + "…" }
+        return out.isEmpty ? nil : out
+    }
 
     var currentVersion: String {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0"
@@ -55,6 +97,7 @@ final class UpdateChecker: ObservableObject {
         UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: lastCheckKey)
         latestVersion = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
         latestURL = url
+        latestNotes = (obj["body"] as? String).flatMap(Self.cleanNotes)
         if hasUpdate {
             let ignored = UserDefaults.standard.string(forKey: ignoredKey)
             if manual || ignored != latestVersion { showPrompt = true }
