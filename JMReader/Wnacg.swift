@@ -15,6 +15,13 @@ import UIKit
 //   item   <li class="cate-N"><a class="ImgA" href="/photos-index-aid-{aid}.html">
 //          <img src="//t4.qy0.ru/data/t/...webp"/></a><a class="txtA">标题</a>
 //          <span class="info">26張圖片，創建於2026-12-13</span></li>
+//   cate   GET /albums-index-cate-{id}[-page-{N}].html (same list markup)
+//   tag    GET /albums-index-tag-{encoded}[-page-{N}].html (same markup)
+//   detail GET /photos-index-aid-{aid}.html: category link
+//          (/albums-index-cate-{id}.html "同人誌／漢化"), uploader
+//          (/albums-user-uid-{uid}.html), tags
+//          (<a class="dv-tag" href="/albums-index-tag-{encoded}.html">name</a>),
+//          intro (<div class="dv-desc-text">, "暫無簡介" when empty)
 //   pages  GET /photos-item-aid-{aid}.html (Referer slide page) returns JS
 //          mReader.initData({"page_url":["http://img5.qy0.ru/.../001.webp?verify=..."]})
 //          verify signatures expire, so page URLs are fetched on reader open.
@@ -42,6 +49,26 @@ struct WnacgHistoryEntry: Codable, Identifiable {
     var comic: WnacgComic {
         WnacgComic(aid: aid, title: title, cover: cover, pages: pages, date: "")
     }
+}
+
+struct WnacgCategory: Identifiable, Equatable {
+    var cateID: Int?         // nil = latest (全部)
+    var name: String
+    var id: String { cateID.map(String.init) ?? "all" }
+}
+
+struct WnacgTag: Identifiable, Equatable {
+    var name: String
+    var path: String         // /albums-index-tag-{encoded}.html
+    var id: String { path }
+}
+
+struct WnacgDetailInfo {
+    var categoryID: Int?
+    var categoryName: String = ""
+    var uploader: String = ""
+    var tags: [WnacgTag] = []
+    var intro: String = ""
 }
 
 // MARK: local store (favourites + history)
@@ -131,6 +158,26 @@ final class WnacgClient {
         return Self.parseList(html)
     }
 
+    func category(cateID: Int, page: Int) async throws -> [WnacgComic] {
+        let suffix = page > 1 ? "-page-\(page)" : ""
+        let html = try await fetch("\(base)/albums-index-cate-\(cateID)\(suffix).html")
+        return Self.parseList(html)
+    }
+
+    func tag(path: String, page: Int) async throws -> [WnacgComic] {
+        var p = path
+        if page > 1, p.hasSuffix(".html") {
+            p = String(p.dropLast(5)) + "-page-\(page).html"
+        }
+        let html = try await fetch(base + p)
+        return Self.parseList(html)
+    }
+
+    func detail(aid: String) async throws -> WnacgDetailInfo {
+        let html = try await fetch("\(base)/photos-index-aid-\(aid).html")
+        return Self.parseDetail(html)
+    }
+
     func search(keyword: String, page: Int) async throws -> [WnacgComic] {
         let q = keyword.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? keyword
         var url = "\(base)/search/?q=\(q)"
@@ -183,6 +230,63 @@ final class WnacgClient {
                                   pages: pages, date: date))
         }
         return out
+    }
+
+    static func parseDetail(_ html: String) -> WnacgDetailInfo {
+        var info = WnacgDetailInfo()
+        // Category: <a class="pd" href="/albums-index-cate-1.html">同人誌／漢化</a>
+        // (the iconRet back link to the same URL has no text, so require text)
+        if let m = firstGroups(#"href="/albums-index-cate-(\d+)\.html">([^<]+)</a>"#, in: html) {
+            info.categoryID = Int(m[0])
+            info.categoryName = decodeEntities(m[1])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let name = firstMatch(#"href="/albums-user-uid-\d+\.html">([^<]+)</a>"#, in: html) {
+            info.uploader = decodeEntities(name)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        // Tags: <a class="dv-tag" href="/albums-index-tag-{encoded}.html">name</a>
+        info.tags = allGroups(#"class="dv-tag" href="(/albums-index-tag-[^"]+\.html)">([^<]+)</a>"#,
+                              in: html).map {
+            WnacgTag(name: decodeEntities($0[1])
+                        .trimmingCharacters(in: .whitespacesAndNewlines),
+                     path: $0[0])
+        }.filter { !$0.name.isEmpty }
+        // Intro: <div class="dv-desc-text" ...> ... </div> ("暫無簡介" = empty)
+        if let raw = firstMatch(#"class="dv-desc-text"[^>]*>([\s\S]*?)</div>"#, in: html) {
+            let text = stripTags(raw)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if text != "暫無簡介" { info.intro = text }
+        }
+        return info
+    }
+
+    private static func firstGroups(_ pattern: String, in text: String) -> [String]? {
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+        let ns = text as NSString
+        guard let m = regex.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)),
+              m.numberOfRanges > 2 else { return nil }
+        return (1..<m.numberOfRanges).map { ns.substring(with: m.range(at: $0)) }
+    }
+
+    private static func allGroups(_ pattern: String, in text: String) -> [[String]] {
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+        let ns = text as NSString
+        return regex.matches(in: text, range: NSRange(location: 0, length: ns.length))
+            .filter { $0.numberOfRanges > 2 }
+            .map { m in (1..<m.numberOfRanges).map { ns.substring(with: m.range(at: $0)) } }
+    }
+
+    private static func stripTags(_ html: String) -> String {
+        var s = html.replacingOccurrences(of: "<br />", with: "\n")
+            .replacingOccurrences(of: "<br/>", with: "\n")
+            .replacingOccurrences(of: "<br>", with: "\n")
+        if let regex = try? NSRegularExpression(pattern: "<[^>]+>") {
+            s = regex.stringByReplacingMatches(
+                in: s, range: NSRange(location: 0, length: (s as NSString).length),
+                withTemplate: "")
+        }
+        return decodeEntities(s)
     }
 
     private static func firstMatch(_ pattern: String, in text: String) -> String? {
@@ -264,15 +368,34 @@ struct WnacgHomeView: View {
     @State private var searchRoute: String?
     @State private var showFavourites = false
     @State private var showHistory = false
+    @State private var selectedCategory = WnacgHomeView.categories[0]
+
+    // Verified cate ids (2026-12-13). The 6/9/13/17 and 7/10/14/18 groups
+    // repeat these names under other sections; left out to avoid confusion.
+    static let categories: [WnacgCategory] = [
+        WnacgCategory(cateID: nil, name: "全部"),
+        WnacgCategory(cateID: 1, name: "漢化"),
+        WnacgCategory(cateID: 12, name: "日語"),
+        WnacgCategory(cateID: 16, name: "English"),
+        WnacgCategory(cateID: 2, name: "CG畫集"),
+        WnacgCategory(cateID: 3, name: "Cosplay"),
+        WnacgCategory(cateID: 22, name: "3D漫畫"),
+        WnacgCategory(cateID: 37, name: "AI圖集"),
+    ]
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 searchBar
                 entryRow
+                categoryChips
                 WnacgPagedGrid(fetchPage: { page in
-                    try await WnacgClient.shared.latest(page: page)
+                    if let cateID = selectedCategory.cateID {
+                        return try await WnacgClient.shared.category(cateID: cateID, page: page)
+                    }
+                    return try await WnacgClient.shared.latest(page: page)
                 })
+                .id(selectedCategory.id)
             }
         }
         .navigationDestination(isPresented: Binding(
@@ -286,6 +409,28 @@ struct WnacgHomeView: View {
         .navigationDestination(isPresented: $showHistory) {
             WnacgHistoryView()
         }
+    }
+
+    private var categoryChips: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(Self.categories) { cate in
+                    let selected = cate == selectedCategory
+                    Button { selectedCategory = cate } label: {
+                        Text(cate.name)
+                            .font(.subheadline.weight(selected ? .semibold : .regular))
+                            .foregroundColor(selected ? .white : .primary)
+                            .padding(.horizontal, 14).padding(.vertical, 7)
+                            .background(selected ? accentPink
+                                                 : Color(.secondarySystemBackground))
+                            .cornerRadius(999)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 14)
+        }
+        .padding(.bottom, 6)
     }
 
     private var searchBar: some View {
@@ -335,6 +480,33 @@ struct WnacgSearchView: View {
             })
         }
         .navigationTitle(keyword)
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+struct WnacgCategoryListView: View {
+    let cateID: Int
+    let title: String
+    var body: some View {
+        ScrollView {
+            WnacgPagedGrid(fetchPage: { page in
+                try await WnacgClient.shared.category(cateID: cateID, page: page)
+            })
+        }
+        .navigationTitle(title)
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+struct WnacgTagListView: View {
+    let tag: WnacgTag
+    var body: some View {
+        ScrollView {
+            WnacgPagedGrid(fetchPage: { page in
+                try await WnacgClient.shared.tag(path: tag.path, page: page)
+            })
+        }
+        .navigationTitle(tag.name)
         .navigationBarTitleDisplayMode(.inline)
     }
 }
@@ -497,6 +669,9 @@ struct WnacgDetailView: View {
     @State private var favourited = false
     @State private var lastPage: Int?
     @State private var showReader = false
+    @State private var info: WnacgDetailInfo?
+    @State private var categoryRoute: WnacgCategory?
+    @State private var tagRoute: WnacgTag?
 
     var body: some View {
         ScrollView {
@@ -538,11 +713,24 @@ struct WnacgDetailView: View {
                                 .cornerRadius(12)
                         }
                     }
+                    if let info { detailMeta(info) }
                 }
                 .padding(.horizontal, 16).padding(.vertical, 14)
             }
         }
         .navigationBarTitleDisplayMode(.inline)
+        .navigationDestination(isPresented: Binding(
+            get: { categoryRoute != nil },
+            set: { if !$0 { categoryRoute = nil } })) {
+            if let cate = categoryRoute, let cateID = cate.cateID {
+                WnacgCategoryListView(cateID: cateID, title: cate.name)
+            }
+        }
+        .navigationDestination(isPresented: Binding(
+            get: { tagRoute != nil },
+            set: { if !$0 { tagRoute = nil } })) {
+            if let tag = tagRoute { WnacgTagListView(tag: tag) }
+        }
         .swipeAnywhereBack { dismiss() }
         .fullScreenCover(isPresented: $showReader) {
             WnacgReaderView(comic: comic, startPage: lastPage ?? 1)
@@ -550,6 +738,50 @@ struct WnacgDetailView: View {
         .onAppear {
             favourited = WnacgStore.isFavourite(comic.aid)
             lastPage = WnacgStore.lastPage(aid: comic.aid)
+        }
+        .task {
+            // Best effort: category/uploader/tags/intro fill in when the
+            // detail HTML arrives; failure never blocks reading.
+            if info == nil {
+                info = try? await WnacgClient.shared.detail(aid: comic.aid)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func detailMeta(_ info: WnacgDetailInfo) -> some View {
+        if !info.categoryName.isEmpty || !info.uploader.isEmpty {
+            HStack(spacing: 10) {
+                if !info.categoryName.isEmpty {
+                    Button {
+                        if let cateID = info.categoryID {
+                            categoryRoute = WnacgCategory(cateID: cateID,
+                                                          name: info.categoryName)
+                        }
+                    } label: {
+                        Text(info.categoryName)
+                            .font(.caption.weight(.medium))
+                            .padding(.horizontal, 10).padding(.vertical, 5)
+                            .background(accentPink.opacity(0.15))
+                            .foregroundColor(accentPink)
+                            .cornerRadius(999)
+                    }
+                    .buttonStyle(.plain)
+                }
+                if !info.uploader.isEmpty {
+                    Text("上傳者：\(info.uploader)")
+                        .font(.caption).foregroundColor(.secondary)
+                }
+            }
+        }
+        if !info.tags.isEmpty {
+            FlowChips(items: info.tags.map(\.name)) { name in
+                tagRoute = info.tags.first { $0.name == name }
+            }
+        }
+        if !info.intro.isEmpty {
+            Text(info.intro)
+                .font(.subheadline).foregroundColor(.secondary)
         }
     }
 
