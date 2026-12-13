@@ -194,11 +194,14 @@ object WnacgClient {
         .readTimeout(25, TimeUnit.SECONDS)
         .build()
 
-    private suspend fun fetch(url: String, referer: String? = null): String =
+    private suspend fun fetch(url: String, referer: String? = null,
+                              callTimeoutSec: Long = 0): String =
         withContext(Dispatchers.IO) {
             val b = Request.Builder().url(url).header("User-Agent", UA)
             if (referer != null) b.header("Referer", referer)
-            client.newCall(b.build()).execute().use { resp ->
+            (if (callTimeoutSec > 0) client.newBuilder()
+                .callTimeout(callTimeoutSec, TimeUnit.SECONDS).build()
+             else client).newCall(b.build()).execute().use { resp ->
                 if (!resp.isSuccessful) throw Exception("请求失败 ${resp.code}")
                 resp.body?.string() ?: ""
             }
@@ -227,7 +230,7 @@ object WnacgClient {
         val q = URLEncoder.encode(keyword, "UTF-8")
         var url = "$BASE/search/?q=$q"
         if (page > 1) url += "&p=$page"
-        return parseList(fetch(url))
+        return parseList(fetch(url, callTimeoutSec = 15))
     }
 
     suspend fun detail(aid: String): WnacgDetailInfo =
@@ -258,10 +261,16 @@ object WnacgClient {
             if (!seen.add(aid)) continue
             var cover = firstMatch("""<img[^>]+src="([^"]+)"""", chunk) ?: ""
             if (cover.startsWith("//")) cover = "https:$cover"
+            // Search results have no txtA: title is the overlay span
+            // inside the ImgA cover link.
             val title = decodeEntities(
-                firstMatch("""class="txtA"[^>]*>([^<]+)</a>""", chunk) ?: "").trim()
+                firstMatch("""class="txtA"[^>]*>([^<]+)</a>""", chunk)
+                    ?: firstMatch(
+                        """class="ImgA[^>]*>[\s\S]*?<span[^>]*>([^<]+)</span>""",
+                        chunk)
+                    ?: "").trim()
             val info = firstMatch("""class="info">([^<]+)""", chunk) ?: ""
-            val pages = firstMatch("""(\d+)\s*張圖片""", info)?.toIntOrNull() ?: 0
+            val pages = firstMatch("""(\d+)\s*[張张][圖图]片""", info)?.toIntOrNull() ?: 0
             val date = firstMatch("""(\d{4}-\d{2}-\d{2})""", info) ?: ""
             if (title.isEmpty()) continue
             out.add(WnacgComic(aid, title, cover, pages, date))
@@ -471,7 +480,10 @@ fun WnacgHomeScreen(router: Router) {
 
 @Composable
 fun WnacgPagedGrid(loader: suspend (Int) -> List<WnacgComic>, router: Router, key: Any,
-                   startPage: Int = 1) {
+                   startPage: Int = 1,
+                   loadingText: String = "加载中…",
+                   emptyText: String = "没有找到相关漫画",
+                   failText: String = "加载失败，点击重试") {
     var items by remember(key) { mutableStateOf<List<WnacgComic>>(emptyList()) }
     var page by remember(key) { mutableIntStateOf(startPage - 1) }
     var loading by remember(key) { mutableStateOf(false) }
@@ -524,11 +536,22 @@ fun WnacgPagedGrid(loader: suspend (Int) -> List<WnacgComic>, router: Router, ke
     LaunchedEffect(shouldLoadMore) { if (shouldLoadMore) loadNext() }
 
     when {
-        loading && items.isEmpty() -> LoadingBox()
-        error != null && items.isEmpty() ->
-            ErrorText(error!!) { scope.launch { loadNext() } }
+        loading && items.isEmpty() -> Box(Modifier.fillMaxSize(),
+            contentAlignment = Alignment.Center) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                CircularProgressIndicator(color = Pink)
+                Spacer(Modifier.height(12.dp))
+                Text(loadingText, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+        error != null && items.isEmpty() -> Box(Modifier.fillMaxSize(),
+            contentAlignment = Alignment.Center) {
+            Text(failText, color = Pink, fontWeight = FontWeight.Medium,
+                modifier = Modifier.clickable { scope.launch { loadNext() } }
+                    .padding(16.dp))
+        }
         items.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Text("没有结果", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(emptyText, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         else -> LazyVerticalGrid(GridCells.Fixed(3), state = gridState,
             contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 20.dp),
@@ -572,6 +595,9 @@ fun WnacgListScreen(dest: WnacgListDest, router: Router) {
             },
             router = router,
             key = "wnacg-${dest.kind}-${dest.arg}",
+            loadingText = if (dest.kind == "search") "搜索中…" else "加载中…",
+            failText = if (dest.kind == "search") "搜索失败，点击重试"
+                       else "加载失败，点击重试",
         )
     }
 }

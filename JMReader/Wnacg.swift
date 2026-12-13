@@ -140,10 +140,11 @@ final class WnacgClient {
     private let base = "https://www.wnacg.com"
     private let ua = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15"
 
-    private func fetch(_ urlString: String, referer: String? = nil) async throws -> String {
+    private func fetch(_ urlString: String, referer: String? = nil,
+                       timeout: TimeInterval = 25) async throws -> String {
         guard let url = URL(string: urlString) else { throw WnacgError.badResponse }
         var req = URLRequest(url: url)
-        req.timeoutInterval = 25
+        req.timeoutInterval = timeout
         req.setValue(ua, forHTTPHeaderField: "User-Agent")
         if let referer { req.setValue(referer, forHTTPHeaderField: "Referer") }
         let (data, resp) = try await URLSession.shared.data(for: req)
@@ -188,7 +189,7 @@ final class WnacgClient {
         let q = keyword.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? keyword
         var url = "\(base)/search/?q=\(q)"
         if page > 1 { url += "&p=\(page)" }
-        let html = try await fetch(url)
+        let html = try await fetch(url, timeout: 15)
         return Self.parseList(html)
     }
 
@@ -224,11 +225,15 @@ final class WnacgClient {
             let coverRaw = firstMatch(#"<img[^>]+src="([^"]+)""#, in: chunk) ?? ""
             var cover = coverRaw
             if cover.hasPrefix("//") { cover = "https:" + cover }
+            // Search results have no txtA: title is the overlay span
+            // inside the ImgA cover link.
             let title = decodeEntities(
-                firstMatch(#"class="txtA"[^>]*>([^<]+)</a>"#, in: chunk) ?? "")
+                firstMatch(#"class="txtA"[^>]*>([^<]+)</a>"#, in: chunk)
+                ?? firstMatch(#"class="ImgA[^>]*>[\s\S]*?<span[^>]*>([^<]+)</span>"#, in: chunk)
+                ?? "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             let info = firstMatch(#"class="info">([^<]+)"#, in: chunk) ?? ""
-            let pages = Int(firstMatch(#"(\d+)\s*張圖片"#, in: info) ?? "") ?? 0
+            let pages = Int(firstMatch(#"(\d+)\s*[張张][圖图]片"#, in: info) ?? "") ?? 0
             let date = firstMatch(#"(\d{4}-\d{2}-\d{2})"#, in: info) ?? ""
             if title.isEmpty { continue }
             seen.insert(aid)
@@ -504,7 +509,8 @@ struct WnacgSearchView: View {
         ScrollView {
             WnacgPagedGrid(fetchPage: { page in
                 try await WnacgClient.shared.search(keyword: keyword, page: page)
-            })
+            }, loadingText: "搜索中…", emptyText: "没有找到相关漫画",
+               failText: "搜索失败，点击重试")
         }
         .navigationTitle(keyword)
         .navigationBarTitleDisplayMode(.inline)
@@ -600,6 +606,9 @@ struct WnacgHistoryView: View {
 struct WnacgPagedGrid: View {
     let fetchPage: (Int) async throws -> [WnacgComic]
     var startPage: Int = 1
+    var loadingText: String = "加载中…"
+    var emptyText: String = "没有找到相关漫画"
+    var failText: String = "加载失败，点击重试"
     @State private var items: [WnacgComic] = []
     @State private var page: Int? = nil
     @State private var loading = false
@@ -609,13 +618,15 @@ struct WnacgPagedGrid: View {
     var body: some View {
         Group {
             if loadFailed && items.isEmpty {
-                VStack(spacing: 12) {
-                    Text("加载失败").font(.headline)
-                    Button("重试") { Task { await loadNext() } }
+                Button { Task { await loadNext() } } label: {
+                    Text(failText).font(.headline).foregroundColor(accentPink)
                 }
                 .frame(maxWidth: .infinity).padding(.vertical, 60)
+            } else if items.isEmpty && ended {
+                Text(emptyText).foregroundColor(.secondary)
+                    .frame(maxWidth: .infinity).padding(.vertical, 60)
             } else if items.isEmpty {
-                ProgressView("加载中…")
+                ProgressView(loadingText)
                     .frame(maxWidth: .infinity).padding(.vertical, 60)
             } else {
                 WnacgGrid(items: items, onLastAppear: {
