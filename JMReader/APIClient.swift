@@ -279,7 +279,9 @@ final class JMClient {
     /// form field is ignored by the server. Returns whether the album
     /// is favorited after the call, per the server's own report.
     func toggleFavorite(albumId: String) async throws -> Bool {
-        let data = try await postForm("favorite", fields: ["aid": albumId])
+        // Non-idempotent toggle: send once to the primary host so a lost
+        // response never retries on a second host and flips the state back.
+        let data = try await postForm("favorite", fields: ["aid": albumId], retryable: false)
         guard let dict = data as? [String: Any],
               !anyString(dict["type"]).isEmpty else { throw JMError.badResponse }
         return anyString(dict["type"]) == "add"
@@ -381,14 +383,29 @@ final class JMClient {
         }
     }
 
-    private func postForm(_ path: String, fields: [String: String]) async throws -> Any {
+    private func postForm(_ path: String, fields: [String: String], retryable: Bool = true) async throws -> Any {
         await bootstrapVersion()
         // POSTs are not raced (check-in / favorite must not fire twice);
-        // serial, but the last-good host goes first.
+        // serial, with the last-good host first. Non-retryable toggles fire
+        // once, and business/auth errors never fail over to other hosts.
+        let hosts = orderedHosts()
+        let targets = retryable ? hosts : Array(hosts.prefix(1))
         var lastError: Error = JMError.badResponse
-        for host in orderedHosts() {
-            do { return try await postOnce(host: host, path: path, fields: fields) }
-            catch { lastError = error }
+        for host in targets {
+            do {
+                let res = try await postOnce(host: host, path: path, fields: fields)
+                preferredHost = host
+                return res
+            } catch let e as JMError {
+                switch e {
+                case .server, .http(401):
+                    throw e
+                default:
+                    lastError = e
+                }
+            } catch {
+                lastError = error
+            }
         }
         throw lastError
     }

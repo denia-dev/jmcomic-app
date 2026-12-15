@@ -344,6 +344,8 @@ fun FavoritesSection(router: Router, account: AccountStore, library: LibraryStor
     var cloud by remember { mutableStateOf<List<JmApi.Album>>(emptyList()) }
     var cloudTotal by remember { mutableIntStateOf(0) }
     var cloudComplete by remember { mutableStateOf(false) }
+    var cloudLoading by remember { mutableStateOf(false) }
+    var renderLimit by remember(tab, folderId, query, Settings.favSortNewest) { mutableIntStateOf(60) }
     var local by remember { mutableStateOf(library.localFavorites()) }
     var folders by remember { mutableStateOf<List<JmApi.Folder>>(listOf(JmApi.Folder("0", "默认收藏"))) }
     var folderId by remember { mutableStateOf("0") }
@@ -363,6 +365,8 @@ fun FavoritesSection(router: Router, account: AccountStore, library: LibraryStor
         local = library.localFavorites()
         if (loggedIn) {
             cloudComplete = false
+            cloudLoading = true
+            msg = null
             FolderRegistry.syncFromCloud(account)
             try {
                 val (total, first, serverFolders) = JmApi.favorites(1, folderId)
@@ -371,44 +375,51 @@ fun FavoritesSection(router: Router, account: AccountStore, library: LibraryStor
                 if (folders.none { it.fid == folderId }) folderId = "0"
                 account.syncFavCount(total)
                 onCloudTotal()
-                // Publish page 1 immediately, then append page by page. The old
-                // all-or-nothing loop discarded EVERYTHING when one of the ~20
-                // serial page requests failed on a flaky direct connection
-                // (426 favorites = 22 pages), and its 15-page cap silently
-                // truncated big collections to 300 items.
-                var all = first.filter { !RemovedFavs.contains(it.id) }
-                cloud = all
-                // "Seen" counts RAW server items, including ones local
-                // rules filter out of `all` (locally removed favorites
-                // the server cannot delete): completeness must never
-                // wait on the filtered count reaching the server
-                // total — with tombstones in the list it never would,
-                // and the earliest-first sort would never engage.
-                // Complete = the pass drained (an empty page, or every
-                // server item seen) without a failed page.
-                var seen = first.size
-                var drained = seen >= total
+                // Publish page 1 immediately, then append page by page with
+                // ID deduplication (JM hosts serve shifting snapshots across
+                // pages; duplicates previously crashed Compose grid keys).
+                val seenIds = HashSet<String>()
+                val all = ArrayList<JmApi.Album>(first.size)
+                for (item in first) {
+                    if (seenIds.add(item.id) && !RemovedFavs.contains(item.id)) all.add(item)
+                }
+                cloud = all.toList()
+                // "seenIds" counts unique RAW server items, including ones
+                // filtered out by RemovedFavs, so completeness can still be
+                // reached when local tombstones exist.
+                var drained = seenIds.size >= total
                 var page = 2
                 var incomplete = false
+                var consecutiveFails = 0
                 while (!drained && page <= 100) {
                     var more: List<JmApi.Album>? = null
-                    for (attempt in 0..1) {
+                    for (attempt in 0..2) {
                         try { more = JmApi.favorites(page, folderId).second; break }
                         catch (e: Exception) {
-                            if (attempt == 1) incomplete = true else delay(400)
+                            if (attempt < 2) delay(300)
                         }
                     }
-                    val m = more ?: break
+                    val m = more
+                    if (m == null) {
+                        incomplete = true
+                        consecutiveFails++
+                        page++
+                        if (consecutiveFails >= 3) break
+                        continue
+                    }
+                    consecutiveFails = 0
                     if (m.isEmpty()) { drained = true; break }
-                    seen += m.size
-                    all = all + m.filter { !RemovedFavs.contains(it.id) }
-                    cloud = all
+                    for (item in m) {
+                        if (seenIds.add(item.id) && !RemovedFavs.contains(item.id)) all.add(item)
+                    }
+                    cloud = all.toList()
                     page++
-                    if (seen >= total) drained = true
+                    if (seenIds.size >= total) drained = true
                 }
                 cloudComplete = drained && !incomplete
                 if (incomplete) msg = "部分收藏没加载完，点「云端」标签可继续重试"
             } catch (e: Exception) { msg = "云端收藏加载失败，点「云端」标签可重试" }
+            finally { cloudLoading = false }
         }
     }
     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -483,6 +494,10 @@ fun FavoritesSection(router: Router, account: AccountStore, library: LibraryStor
             focusedBorderColor = Pink,
         ),
         modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp))
+    if (loggedIn && tab == 0 && cloudLoading && cloudTotal > cloud.size) {
+        Text("正在加载收藏 ${cloud.size}/$cloudTotal…", fontSize = 12.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(bottom = 6.dp))
+    }
     msg?.let { Text(it, fontSize = 12.sp, color = Pink, modifier = Modifier.padding(bottom = 6.dp)) }
     // Sort (iOS semantics): newest = the loader's own order (server
     // order for cloud, favorite-date descending for local); earliest
@@ -498,29 +513,46 @@ fun FavoritesSection(router: Router, account: AccountStore, library: LibraryStor
     if (filtered.isEmpty()) {
         Text("没有匹配的收藏", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(vertical = 12.dp))
     } else {
-        LazyVerticalGrid(GridCells.Fixed(3), modifier = Modifier.heightIn(max = 2000.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(12.dp),
-            userScrollEnabled = false) {
-            items(filtered, key = { it.id }) { album ->
-                Box {
-                    AlbumCard(album, router)
-                    if (moveMode && tab == 0 && loggedIn) {
-                        Box(Modifier.matchParentSize().clickable { pendingMove = album })
-                    }
-                    if (selectMode) {
-                        Box(Modifier.matchParentSize().clickable {
-                            selectedIds = if (selectedIds.contains(album.id)) selectedIds - album.id else selectedIds + album.id
-                        })
-                        if (selectedIds.contains(album.id)) {
-                            Surface(shape = CircleShape, color = Pink,
-                                modifier = Modifier.align(Alignment.TopEnd).padding(4.dp).size(20.dp)) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Text("✓", color = Color.White, fontSize = 12.sp)
+        // Render chunked 3-column rows inside the parent verticalScroll rather
+        // than a fixed-max-height LazyVerticalGrid (2000.dp clipped accounts
+        // beyond ~30 favorites), windowed by renderLimit for smooth scrolling.
+        val shown = filtered.take(renderLimit)
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            shown.chunked(3).forEach { row ->
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    row.forEach { album ->
+                        Box(Modifier.weight(1f)) {
+                            AlbumCard(album, router)
+                            if (moveMode && tab == 0 && loggedIn) {
+                                Box(Modifier.matchParentSize().clickable { pendingMove = album })
+                            }
+                            if (selectMode) {
+                                Box(Modifier.matchParentSize().clickable {
+                                    selectedIds = if (selectedIds.contains(album.id)) selectedIds - album.id else selectedIds + album.id
+                                })
+                                if (selectedIds.contains(album.id)) {
+                                    Surface(shape = CircleShape, color = Pink,
+                                        modifier = Modifier.align(Alignment.TopEnd).padding(4.dp).size(20.dp)) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Text("✓", color = Color.White, fontSize = 12.sp)
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
+                    repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
                 }
+            }
+        }
+        if (filtered.size > renderLimit) {
+            Spacer(Modifier.height(10.dp))
+            OutlinedButton(
+                onClick = { renderLimit += 60 },
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("加载更多（已显示 ${shown.size} / ${filtered.size}）", color = Pink, fontSize = 13.sp)
             }
         }
     }
@@ -788,7 +820,7 @@ fun DetailScreen(dest: DetailDest, router: Router, account: AccountStore, librar
                                     pickFolders.forEach { f ->
                                         TextButton(onClick = {
                                             showFolderPick = false
-                                            library.addFavorite(albumModel); fav = true
+                                            fav = true
                                             scope.launch {
                                                 try {
                                                     // Toggle endpoint: if the server already
@@ -803,7 +835,7 @@ fun DetailScreen(dest: DetailDest, router: Router, account: AccountStore, librar
                                                     if (refreshed != null) {
                                                         fav = refreshed
                                                         if (refreshed) RemovedFavs.clear(dest.id)
-                                                        else { RemovedFavs.add(dest.id); library.removeFavorite(dest.id) }
+                                                        else RemovedFavs.add(dest.id)
                                                     }
                                                     toast = if (refreshed == null)
                                                         "收藏操作结果暂时无法确认，请稍后刷新（${e.message ?: "网络错误"}）"

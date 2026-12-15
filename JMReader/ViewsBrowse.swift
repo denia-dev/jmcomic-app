@@ -1155,7 +1155,7 @@ struct FavoritesView: View {
                 await account.ensureCloudCache()
                 if !sortNewest { await account.loadAllCloud() }
             }
-            .task(id: sortNewest) {
+            .task(id: "\(sortNewest)-\(account.cloudFolderId)") {
                 if !sortNewest { await account.loadAllCloud() }
             }
             .onChange(of: favQuery) { _ in cloudRenderLimit = 60 }
@@ -1538,7 +1538,7 @@ struct DetailView: View {
                 // Server-side toggle; trust its report over local state.
                 let nowFav = try await JMClient.shared.toggleFavorite(albumId: comic.id)
                 cloudFav = nowFav
-                if nowFav { account.clearRemovedFav(comic.id) }
+                if nowFav { account.applyCloudAddition(comic) }
                 else { account.applyCloudRemoval(aid: comic.id) }
             } catch {
                 favAlert = favErrorMessage(error)
@@ -1563,7 +1563,10 @@ struct DetailView: View {
                     nowFav = try await JMClient.shared.toggleFavorite(albumId: comic.id)
                 }
                 cloudFav = nowFav
-                if nowFav { account.clearRemovedFav(comic.id) }
+                if nowFav {
+                    if folderId == "0" { account.applyCloudAddition(comic) }
+                    else { account.clearRemovedFav(comic.id) }
+                }
                 if folderId != "0" {
                     try await JMClient.shared.favoriteFolderMove(albumId: comic.id, folderId: folderId)
                 }

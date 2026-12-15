@@ -404,8 +404,8 @@ final class AccountStore: ObservableObject {
         if id != "0", folderItems[id] == nil { await loadFolderPage() }
     }
 
-    func loadFolderPage(reset: Bool = false) async {
-        let fid = cloudFolderId
+    func loadFolderPage(folderId targetFolder: String? = nil, reset: Bool = false) async {
+        let fid = targetFolder ?? cloudFolderId
         guard fid != "0", !folderLoading, isLoggedIn else { return }
         if reset { folderItems[fid] = []; folderPages[fid] = 0; folderTotals[fid] = 0 }
         let loaded = folderItems[fid] ?? []
@@ -413,15 +413,20 @@ final class AccountStore: ObservableObject {
         folderLoading = true
         cloudLoading = true
         defer { folderLoading = false; cloudLoading = false }
-        do {
-            let page = (folderPages[fid] ?? 0) + 1
-            let res = try await JMClient.shared.favorites(page: page, folderId: fid)
-            noteFolders(res.folders)
-            folderTotals[fid] = res.total
-            folderPages[fid] = page
-            let known = Set(loaded.map(\.id))
-            folderItems[fid] = loaded + res.items.filter { !known.contains($0.id) && !isRemovedFav($0.id) }
-        } catch { /* keep what we have */ }
+        let page = (folderPages[fid] ?? 0) + 1
+        for attempt in 0..<2 {
+            do {
+                let res = try await JMClient.shared.favorites(page: page, folderId: fid)
+                noteFolders(res.folders)
+                folderTotals[fid] = res.total
+                folderPages[fid] = page
+                let known = Set(loaded.map(\.id))
+                folderItems[fid] = loaded + res.items.filter { !known.contains($0.id) && !isRemovedFav($0.id) }
+                return
+            } catch {
+                if attempt == 0 { try? await Task.sleep(nanoseconds: 300_000_000) }
+            }
+        }
     }
 
     func createFolder(name: String) async {
@@ -517,6 +522,20 @@ final class AccountStore: ObservableObject {
         } else if cloudFolderId == "0" {
             // Moved back to the default folder: a front-reconcile picks it up.
             await reconcileCloudCache()
+        }
+    }
+
+    /// After a favorite addition: clear any removal tombstone and prepend
+    /// the comic to the hydrated default-folder cache so FavoritesView reflects
+    /// the change immediately without waiting for a server round-trip.
+    func applyCloudAddition(_ comic: Comic) {
+        clearRemovedFav(comic.id)
+        guard cloudOwner == username else { return }
+        if !cloudFavorites.contains(where: { $0.id == comic.id }) {
+            cloudFavorites.insert(comic, at: 0)
+            cloudTotal += 1
+            syncFavoritesCount(cloudTotal)
+            persistCloudSnapshot()
         }
     }
 
@@ -636,7 +655,7 @@ final class AccountStore: ObservableObject {
         guard let res = try? await JMClient.shared.favorites(page: 1) else { return }
         noteFolders(res.folders)
         if res.total == cloudTotal && res.items.first?.id == cloudFavorites.first?.id {
-            if cloudFavorites.count >= cloudTotal {
+            if cloudAllFetched || cloudFavorites.count + removedFavTombstones.count >= cloudTotal {
                 cloudAllFetched = true
                 return // cache is fresh
             }
@@ -738,7 +757,7 @@ final class AccountStore: ObservableObject {
             // Pages attempted is NOT completeness: shifting host
             // snapshots can leave holes between pages. Only the
             // unique count vs the server total proves the list whole.
-            if cloudFavorites.count >= cloudTotal {
+            if cloudFavorites.count + removedFavTombstones.count >= cloudTotal {
                 cloudAllFetched = true
             } else {
                 await repairCloudHoles()
@@ -797,25 +816,31 @@ final class AccountStore: ObservableObject {
             // the same shifting-snapshot holes as the default folder,
             // and loadFolderPage already unions by id.
             let fid = cloudFolderId
+            let folderCount: () -> Int = { self.folderItems[fid]?.count ?? 0 }
+            let folderFull: () -> Bool = {
+                if self.folderBulkDone.contains(fid) { return true }
+                let t = self.folderTotals[fid] ?? 0
+                return t > 0 && folderCount() >= t
+            }
             var passes = 0
             while passes < 3 {
                 passes += 1
-                let before = displayedCloud.count
+                let before = folderCount()
                 var guardPages = 0
-                while !displayedCloudFullyLoaded, guardPages < 200 {
-                    let b = displayedCloud.count
-                    await loadFolderPage()
+                while !folderFull(), guardPages < 200 {
+                    let b = folderCount()
+                    await loadFolderPage(folderId: fid)
                     guardPages += 1
-                    if displayedCloud.count == b { break }
+                    if folderCount() == b { break }
                 }
-                if displayedCloudFullyLoaded { break }
-                if displayedCloud.count <= before { break }
+                if folderFull() { break }
+                if folderCount() <= before { break }
                 folderPages[fid] = 0
             }
             // Only a genuinely complete folder counts as done; marking
             // a short folder done froze it half-loaded (same lesson as
             // the default folder's completion rule below).
-            if displayedCloudFullyLoaded { folderBulkDone.insert(fid) }
+            if folderFull() { folderBulkDone.insert(fid) }
             return
         }
         // Two view tasks can ask for this at once; overlapping runs used to
@@ -909,6 +934,12 @@ final class AccountStore: ObservableObject {
                 // wave (~7 for a big account), not per item — the
                 // freeze lesson above is about per-item publishes.
                 // Completeness follows the serverSeen rule above.
+                // Rebuild from the pre-pass base in strict ascending page
+                // order after each tail-first wave; otherwise earlier waves'
+                // items stay in serverSeen and later (smaller-page) waves get
+                // appended behind them, scrambling the persisted order.
+                let baseMerged = merged
+                let baseSeen = serverSeen
                 var buffered: [Int: [Comic]] = [:]
                 let descending = pages.sorted(by: >)
                 for chunkStart in stride(from: 0, to: descending.count, by: 16) {
@@ -916,11 +947,15 @@ final class AccountStore: ObservableObject {
                     let fetched = await fetchFavoritePages(chunk)
                     failedPages += chunk.count - fetched.count
                     for (p, items) in fetched { buffered[p] = items }
+                    var waveMerged = baseMerged
+                    var waveSeen = baseSeen
                     for p in pages {
-                        for item in buffered[p] ?? [] where serverSeen.insert(item.id).inserted && !isRemovedFav(item.id) {
-                            merged.append(item)
+                        for item in buffered[p] ?? [] where waveSeen.insert(item.id).inserted && !isRemovedFav(item.id) {
+                            waveMerged.append(item)
                         }
                     }
+                    merged = waveMerged
+                    serverSeen = waveSeen
                     if merged.count != cloudFavorites.count { cloudFavorites = merged }
                     if serverSeen.count >= cloudTotal { complete = true; break }
                 }
