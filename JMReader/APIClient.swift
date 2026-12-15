@@ -46,6 +46,7 @@ final class JMClient {
 
     private init() {
         let cfg = URLSessionConfiguration.default
+        cfg.httpMaximumConnectionsPerHost = 12
         cfg.timeoutIntervalForRequest = 25
         cfg.timeoutIntervalForResource = 30
         cfg.waitsForConnectivity = true
@@ -238,9 +239,14 @@ final class JMClient {
 
     /// One page of cloud favorites in one folder ("0" = default folder).
     /// The response also carries `folder_list` (all folders: FID + name).
-    func favorites(page: Int, folderId: String = "0")
+    /// Set `preferSingleHost: true` during bulk paging so every page in a pass
+    /// hits the same host snapshot (avoiding cross-host pagination drift and
+    /// N-way socket storms), falling back to racing the rest only on failure.
+    func favorites(page: Int, folderId: String = "0", preferSingleHost: Bool = false)
         async throws -> (total: Int, items: [Comic], folders: [FavFolder]) {
-        let data = try await request("favorite", params: ["page": "\(page)", "folder_id": folderId])
+        let data = try await request("favorite",
+                                     params: ["page": "\(page)", "folder_id": folderId],
+                                     preferSingleHost: preferSingleHost)
         if let obj = data as? [String: Any] {
             var folders: [FavFolder] = []
             if let fl = obj["folder_list"] as? [Any] {
@@ -337,7 +343,7 @@ final class JMClient {
         return [preferredHost] + hosts.filter { $0 != preferredHost }
     }
 
-    private func request(_ path: String, params: [String: String]) async throws -> Any {
+    private func request(_ path: String, params: [String: String], preferSingleHost: Bool = false) async throws -> Any {
         await bootstrapVersion()
         // Race both API hosts and take the first success. GETs are idempotent,
         // and the hosts' latency differs wildly by network: serial failover
@@ -346,9 +352,10 @@ final class JMClient {
         // search page felt stuck.
         let hosts = orderedHosts()
         if hosts.count == 1 { return try await getOnce(host: hosts[0], path: path, params: params) }
-        if LineStore.shared.manualAPIHost != nil {
-            // Manual line: the pinned host goes alone first; only a hard
-            // failure falls back to racing the rest of the pool.
+        if LineStore.shared.manualAPIHost != nil || (preferSingleHost && preferredHost != nil) {
+            // Manual line or bulk-paging pinned host: hit the primary host
+            // alone first to keep one consistent snapshot and avoid N-way
+            // connection bursts; fall back to racing the rest on failure.
             do {
                 let value = try await getOnce(host: hosts[0], path: path, params: params)
                 preferredHost = hosts[0]

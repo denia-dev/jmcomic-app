@@ -1086,6 +1086,17 @@ struct FavoritesView: View {
                                     .font(.subheadline).foregroundColor(.secondary)
                             }
                             .padding(.horizontal, 16).padding(.bottom, 8)
+                        } else if !sortNewest, account.displayedCloudTotal > 0, !account.displayedCloudFullyLoaded {
+                            HStack(spacing: 8) {
+                                Text("已加载 \(account.displayedCloud.count)/\(account.displayedCloudTotal)，部分页面加载失败")
+                                    .font(.caption).foregroundColor(.secondary)
+                                Button("继续补全") {
+                                    Task { await account.loadAllCloud() }
+                                }
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(accentPink)
+                            }
+                            .padding(.horizontal, 16).padding(.bottom, 8)
                         }
                         if shownCloud.isEmpty && !account.cloudLoading && !account.cloudBulkLoading {
                             Text(favQuery.isEmpty ? "这个收藏夹还没有收藏" : "没有匹配的收藏").foregroundColor(.secondary)
@@ -1155,12 +1166,15 @@ struct FavoritesView: View {
                 await account.ensureCloudCache()
                 if !sortNewest { await account.loadAllCloud() }
             }
-            .task(id: "\(sortNewest)-\(account.cloudFolderId)") {
-                if !sortNewest { await account.loadAllCloud() }
-            }
             .onChange(of: favQuery) { _ in cloudRenderLimit = 60 }
-            .onChange(of: sortNewest) { _ in cloudRenderLimit = 60 }
-            .onChange(of: account.cloudFolderId) { _ in cloudRenderLimit = 60 }
+            .onChange(of: sortNewest) { isNewest in
+                cloudRenderLimit = 60
+                if !isNewest { Task { await account.loadAllCloud() } }
+            }
+            .onChange(of: account.cloudFolderId) { _ in
+                cloudRenderLimit = 60
+                if !sortNewest { Task { await account.loadAllCloud() } }
+            }
         }
     }
 

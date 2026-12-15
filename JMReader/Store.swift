@@ -901,99 +901,114 @@ final class AccountStore: ObservableObject {
             }
             if pages.isEmpty { break }
             let seenBefore = serverSeen.count
-            // Pages that failed every retry are ABSENT from the fetch
-            // result. A pass with absent pages proves nothing about
-            // convergence — the old rule counted a fully-failed pass
-            // as "no new ids, complete" and persisted a half list as
-            // allFetched (2026-12-15 report). Track absences per pass.
-            var failedPages = 0
-            if favSortNewest {
-                // Chunked like the earliest branch so progress publishes
-                // per wave (~4 publishes for 55 pages, not per item).
-                for chunkStart in stride(from: 0, to: pages.count, by: 16) {
-                    let chunk = Array(pages[chunkStart..<min(chunkStart + 16, pages.count)])
-                    let fetched = await fetchFavoritePages(chunk)
-                    failedPages += chunk.count - fetched.count
-                    for p in chunk {
-                        for item in fetched[p] ?? [] where serverSeen.insert(item.id).inserted && !isRemovedFav(item.id) {
-                            merged.append(item)
-                        }
+            let baseMerged = merged
+            let baseSeen = serverSeen
+            let isFullPass = (pages.first == 1 && pages.last == totalPages)
+            var buffered: [Int: [Comic]] = [:]
+            var missingPages: [Int] = []
+
+            let rebuildFromBuffer: () -> Void = {
+                var waveMerged: [Comic] = []
+                var waveSeen = Set<String>()
+                if isFullPass {
+                    // Full pass: place any cached items not yet covered by
+                    // buffered pages first so count never drops mid-load, then
+                    // append buffered pages in strict ascending page order so
+                    // earliest-first reversal always shows the true tail first
+                    // and the finished pass heals into canonical 1...N order.
+                    var bufferedIds = Set<String>()
+                    for p in pages {
+                        for item in buffered[p] ?? [] { bufferedIds.insert(item.id) }
                     }
-                    if merged.count != cloudFavorites.count { cloudFavorites = merged }
-                    if serverSeen.count >= cloudTotal { complete = true; break }
-                }
-            } else {
-                // Earliest-first display reverses the whole list, so
-                // the albums on the LAST server pages are the ones
-                // the user sees first. Fetch tail-first in wave-sized
-                // chunks; after each chunk, merge everything fetched
-                // so far IN ASCENDING PAGE ORDER (fetch order must
-                // not scramble the list) and publish: the earliest
-                // albums are resident within the first wave instead
-                // of after all ~55 pages. Publishes here are once per
-                // wave (~7 for a big account), not per item — the
-                // freeze lesson above is about per-item publishes.
-                // Completeness follows the serverSeen rule above.
-                // Rebuild from the pre-pass base in strict ascending page
-                // order after each tail-first wave; otherwise earlier waves'
-                // items stay in serverSeen and later (smaller-page) waves get
-                // appended behind them, scrambling the persisted order.
-                let baseMerged = merged
-                let baseSeen = serverSeen
-                var buffered: [Int: [Comic]] = [:]
-                let descending = pages.sorted(by: >)
-                for chunkStart in stride(from: 0, to: descending.count, by: 16) {
-                    let chunk = Array(descending[chunkStart..<min(chunkStart + 16, descending.count)])
-                    let fetched = await fetchFavoritePages(chunk)
-                    failedPages += chunk.count - fetched.count
-                    for (p, items) in fetched { buffered[p] = items }
-                    var waveMerged = baseMerged
-                    var waveSeen = baseSeen
+                    for item in baseMerged where !bufferedIds.contains(item.id) && !isRemovedFav(item.id) {
+                        if waveSeen.insert(item.id).inserted { waveMerged.append(item) }
+                    }
                     for p in pages {
                         for item in buffered[p] ?? [] where waveSeen.insert(item.id).inserted && !isRemovedFav(item.id) {
                             waveMerged.append(item)
                         }
                     }
-                    merged = waveMerged
-                    serverSeen = waveSeen
-                    if merged.count != cloudFavorites.count { cloudFavorites = merged }
-                    if serverSeen.count >= cloudTotal { complete = true; break }
+                } else {
+                    waveMerged = baseMerged
+                    waveSeen = baseSeen
+                    for p in pages {
+                        for item in buffered[p] ?? [] where waveSeen.insert(item.id).inserted && !isRemovedFav(item.id) {
+                            waveMerged.append(item)
+                        }
+                    }
                 }
+                merged = waveMerged
+                serverSeen = waveSeen
+                if merged.count != cloudFavorites.count { cloudFavorites = merged }
             }
-            if serverSeen.count >= cloudTotal { complete = true; break }
+
+            // Fetch in waves of 12 (aligned with httpMaximumConnectionsPerHost).
+            // Earliest-first fetches tail-first so the earliest comics land on
+            // the very first wave; newest-first fetches head-first. Never break
+            // early on pass 1 before all pages are fetched: a stale cloudTotal
+            // slightly smaller than the true count would otherwise skip entire
+            // pages at the end of the pass.
+            let fetchOrder = favSortNewest ? pages : pages.sorted(by: >)
+            for chunkStart in stride(from: 0, to: fetchOrder.count, by: 12) {
+                let chunk = Array(fetchOrder[chunkStart..<min(chunkStart + 12, fetchOrder.count)])
+                let fetched = await fetchFavoritePages(chunk, preferSingleHost: true)
+                for p in chunk {
+                    if let items = fetched[p] { buffered[p] = items }
+                    else { missingPages.append(p) }
+                }
+                rebuildFromBuffer()
+                if pass > 1, serverSeen.count >= cloudTotal { complete = true; break }
+            }
+
+            // Targeted retries for ONLY the failed pages in this pass (instead
+            // of re-blasting all ~55 pages), falling back to multi-host racing
+            // so a flaky pinned host cannot leave permanent holes.
+            var retryRound = 0
+            while !missingPages.isEmpty, retryRound < 3 {
+                retryRound += 1
+                try? await Task.sleep(nanoseconds: UInt64(retryRound) * 500_000_000)
+                let toRetry = missingPages
+                missingPages = []
+                let recovered = await fetchFavoritePages(toRetry, preferSingleHost: false)
+                for p in toRetry {
+                    if let items = recovered[p] { buffered[p] = items }
+                    else { missingPages.append(p) }
+                }
+                rebuildFromBuffer()
+            }
+
+            let failedPages = missingPages.count
+            if failedPages == 0, serverSeen.count >= cloudTotal { complete = true; break }
             // Converged ONLY when every page actually returned and a
             // full pass surfaced no new ids. With failed pages, loop
-            // again (next pass re-fetches all pages); if passes run
-            // out with failures outstanding, complete stays false, the
-            // snapshot persists allFetched=false, and the next profile
-            // visit resumes via reconcile/loadAllCloud.
+            // again; if passes run out with failures outstanding, complete
+            // stays false so the next visit or retry button resumes cleanly.
             if failedPages == 0, serverSeen.count == seenBefore { complete = true; break }
         }
-        if merged.count != cloudFavorites.count { cloudFavorites = merged }
-        cloudPage = totalPages
+        if merged.map(\.id) != cloudFavorites.map(\.id) { cloudFavorites = merged }
+        if complete { cloudPage = totalPages }
         cloudAllFetched = complete
         persistCloudSnapshot()
     }
 
-    /// Fetch a set of default-folder favorites pages in waves of 16
-    /// (firing all ~54 pages at once bursts the network stack and the
-    /// decrypt queue, and the stall lands right on the profile page;
-    /// 8 was needlessly slow on a healthy network — 16 small JSON
-    /// responses per wave is still well bounded, ~4 waves for a
-    /// 55-page account). A page whose request fails is retried twice
-    /// more; a page that still fails is ABSENT from the result —
-    /// never present-but-empty — so a hole is distinguishable from a
-    /// genuinely empty page, and callers must not treat absence as
-    /// convergence.
-    private func fetchFavoritePages(_ pages: [Int]) async -> [Int: [Comic]] {
+    /// Fetch a set of default-folder favorites pages in waves of 12
+    /// (matching URLSession's per-host connection limit so requests do not
+    /// queue behind 6-socket contention and cascade into 12s timeouts).
+    /// A page whose request fails is retried twice more; a page that still
+    /// fails is ABSENT from the result — never present-but-empty — so a hole
+    /// is distinguishable from a genuinely empty page.
+    private func fetchFavoritePages(_ pages: [Int], preferSingleHost: Bool = true) async -> [Int: [Comic]] {
         var out: [Int: [Comic]] = [:]
-        for waveStart in stride(from: 0, to: pages.count, by: 16) {
-            let wave = Array(pages[waveStart..<min(waveStart + 16, pages.count)])
+        for waveStart in stride(from: 0, to: pages.count, by: 12) {
+            let wave = Array(pages[waveStart..<min(waveStart + 12, pages.count)])
             let waveResult = await withTaskGroup(of: (Int, [Comic]?).self, returning: [Int: [Comic]?].self) { group in
                 for p in wave {
                     group.addTask {
                         for attempt in 0..<3 {
-                            if let r = try? await JMClient.shared.favorites(page: p) {
+                            // First attempt uses the pinned host for snapshot
+                            // consistency; retries race all hosts to recover.
+                            let single = preferSingleHost && attempt == 0
+                            if let r = try? await JMClient.shared.favorites(page: p, preferSingleHost: single) {
                                 return (p, r.items)
                             }
                             if attempt < 2 {
