@@ -986,7 +986,7 @@ final class AccountStore: ObservableObject {
             var buffered: [Int: [Comic]] = [:]
             var missingPages: [Int] = []
 
-            let rebuildFromBuffer: () -> Void = {
+            func rebuildFromBuffer() {
                 var waveMerged: [Comic] = []
                 var waveSeen = Set<String>()
                 // Keep active in-app additions pinned at the head so a stale
