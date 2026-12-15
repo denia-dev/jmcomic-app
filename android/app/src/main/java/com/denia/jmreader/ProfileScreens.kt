@@ -345,10 +345,10 @@ fun FavoritesSection(router: Router, account: AccountStore, library: LibraryStor
     var cloudTotal by remember { mutableIntStateOf(0) }
     var cloudComplete by remember { mutableStateOf(false) }
     var cloudLoading by remember { mutableStateOf(false) }
-    var renderLimit by remember(tab, folderId, query, Settings.favSortNewest) { mutableIntStateOf(60) }
     var local by remember { mutableStateOf(library.localFavorites()) }
     var folders by remember { mutableStateOf<List<JmApi.Folder>>(listOf(JmApi.Folder("0", "默认收藏"))) }
     var folderId by remember { mutableStateOf("0") }
+    var renderLimit by remember(tab, folderId, query, Settings.favSortNewest) { mutableIntStateOf(60) }
     var cloudReload by remember { mutableIntStateOf(0) }
     val context = LocalContext.current
     var moveMode by remember { mutableStateOf(false) }
