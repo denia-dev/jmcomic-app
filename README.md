@@ -2,6 +2,8 @@
 
 简洁、无广告的 JMComic 第三方阅读客户端，iOS 与 Android 双端原生，另有网页版。
 
+网页版：https://my-modules.peimingliang8.workers.dev/jm/
+
 > 第三方客户端，与 JMComic 官方无关，仅供学习交流。
 
 ## 功能
