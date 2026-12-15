@@ -342,6 +342,62 @@ final class AccountStore: ObservableObject {
         if let user { UserDefaults.standard.removeObject(forKey: removedFavKey(for: user)) }
     }
 
+    // MARK: - recently-added favorite pins
+    /// Symmetric counterpart to removedFavTombstones: JM's favorites hosts
+    /// flip-flop between stale and fresh snapshots for 12+ hours, so a
+    /// newly favorited comic can be absent from a stale host's page 1 —
+    /// causing reconcile/shrink repair or full-pass reload to erase it and
+    /// later resurrect it when a fresh host replies. Pin recent in-app
+    /// additions for 24h (cleared immediately on unfavorite or folder move)
+    /// so stale mirrors can never drop them in either sort mode.
+    private struct AddedFavPin: Codable {
+        let comic: Comic
+        let addedAt: TimeInterval
+    }
+    private var addedFavPins: [String: AddedFavPin] = [:]
+
+    private func addedFavKey(for user: String) -> String { "jm.addedFavs.v1.\(user)" }
+
+    private func loadAddedFavs(for user: String) {
+        guard let data = UserDefaults.standard.data(forKey: addedFavKey(for: user)),
+              let saved = try? JSONDecoder().decode([String: AddedFavPin].self, from: data) else {
+            addedFavPins = [:]
+            return
+        }
+        let cutoff = Date().timeIntervalSince1970 - 24 * 3600
+        addedFavPins = saved.filter { $0.value.addedAt > cutoff && !isRemovedFav($0.key) }
+    }
+
+    private func saveAddedFavs() {
+        guard let user = username else { return }
+        if let data = try? JSONEncoder().encode(addedFavPins) {
+            UserDefaults.standard.set(data, forKey: addedFavKey(for: user))
+        }
+    }
+
+    private func clearAddedFav(_ id: String) {
+        if addedFavPins.removeValue(forKey: id) != nil { saveAddedFavs() }
+    }
+
+    private func clearAddedFavs(for user: String?) {
+        addedFavPins = [:]
+        if let user { UserDefaults.standard.removeObject(forKey: addedFavKey(for: user)) }
+    }
+
+    /// Prepend any active pinned additions missing from `cloudFavorites`
+    /// (newest addedAt first) so stale host responses never hide them.
+    private func ensurePinnedAdditionsInHead() {
+        guard !addedFavPins.isEmpty else { return }
+        let existing = Set(cloudFavorites.map(\.id))
+        let missing = addedFavPins.values
+            .filter { !existing.contains($0.comic.id) && !isRemovedFav($0.comic.id) }
+            .sorted { $0.addedAt > $1.addedAt }
+            .map(\.comic)
+        guard !missing.isEmpty else { return }
+        cloudFavorites = missing + cloudFavorites
+        cloudTotal = max(cloudTotal, cloudFavorites.count)
+    }
+
     private var cloudTombstonesFetchedAt: Date?
 
     private var registryKey: String? {
@@ -506,6 +562,7 @@ final class AccountStore: ObservableObject {
     /// After a move: drop the comic from every cached list except the
     /// target's, and invalidate the target so it refetches.
     func applyFolderMove(aid: String, toFolder: String) async {
+        if toFolder != "0" { clearAddedFav(aid) }
         if toFolder != "0", cloudFavorites.contains(where: { $0.id == aid }) {
             cloudFavorites.removeAll { $0.id == aid }
             cloudTotal = max(0, cloudTotal - 1)
@@ -530,10 +587,12 @@ final class AccountStore: ObservableObject {
     /// the change immediately without waiting for a server round-trip.
     func applyCloudAddition(_ comic: Comic) {
         clearRemovedFav(comic.id)
+        addedFavPins[comic.id] = AddedFavPin(comic: comic, addedAt: Date().timeIntervalSince1970)
+        saveAddedFavs()
         guard cloudOwner == username else { return }
         if !cloudFavorites.contains(where: { $0.id == comic.id }) {
             cloudFavorites.insert(comic, at: 0)
-            cloudTotal += 1
+            cloudTotal = max(cloudTotal + 1, cloudFavorites.count)
             syncFavoritesCount(cloudTotal)
             persistCloudSnapshot()
         }
@@ -542,6 +601,7 @@ final class AccountStore: ObservableObject {
     /// After an unfavorite: drop the comic from every cached list and
     /// fix the totals (mirrors applyFolderMove's cache surgery).
     func applyCloudRemoval(aid: String) {
+        clearAddedFav(aid)
         removedFavTombstones[aid] = Date().timeIntervalSince1970
         saveRemovedFavs()
         if cloudFavorites.contains(where: { $0.id == aid }) {
@@ -610,6 +670,7 @@ final class AccountStore: ObservableObject {
         cloudPage = snap.pages
         cloudPageSize = snap.pageSize
         cloudAllFetched = snap.allFetched
+        ensurePinnedAdditionsInHead()
         // Self-heal: a snapshot claiming completeness while holding far
         // fewer items than the server total is a half-load persisted by
         // the old completion rule (failed pages counted as converged).
@@ -632,7 +693,7 @@ final class AccountStore: ObservableObject {
             cloudFavorites = []; cloudPage = 0; cloudTotal = 0; cloudPageSize = 0; cloudAllFetched = false; folderBulkDone = []
             cloudFolders = []; cloudFolderId = "0"
             folderItems = [:]; folderTotals = [:]; folderPages = [:]
-            if let user = username { loadTombstones(for: user); loadRemovedFavs(for: user) }
+            if let user = username { loadTombstones(for: user); loadRemovedFavs(for: user); loadAddedFavs(for: user) }
             await hydrateCloudFromDisk()
         }
         await refreshCloudTombstones()
@@ -665,7 +726,11 @@ final class AccountStore: ObservableObject {
             await loadAllCloud()
             return
         }
-        if res.total < cloudFavorites.count {
+        // Recent in-app additions may not yet exist on a stale mirror;
+        // discount pinned additions before treating a smaller server total
+        // as a real shrink.
+        let unpinnedCount = max(0, cloudFavorites.count - addedFavPins.count)
+        if res.total < unpinnedCount {
             // A single page-1 read saying the total SHRANK used to
             // clear the whole cache and reload from page 1. But the
             // favorites hosts serve shifting snapshots for hours, so a
@@ -676,12 +741,18 @@ final class AccountStore: ObservableObject {
             // second read before touching anything; an unconfirmed
             // shrink leaves the cache exactly as it is.
             guard let confirm = try? await JMClient.shared.favorites(page: 1),
-                  confirm.total < cloudFavorites.count else { return }
+                  confirm.total < unpinnedCount else { return }
             if confirm.items.count > 0 { cloudPageSize = confirm.items.count }
             await repairShrunkCloudCache(serverTotal: confirm.total)
             return
         }
+        // Match against ANY known cached id (not only cloudFavorites.first):
+        // when a newly added comic sits at index 0 locally but a stale mirror
+        // hasn't synced it yet, checking only .first missed the overlap and
+        // nuked the entire cache, making the new comic disappear and reappear.
+        let knownIds = Set(cloudFavorites.map(\.id))
         var fresh: [Comic] = []
+        var freshIds = Set<String>()
         var pageItems = res.items
         var overlapped = false
         for page in 1...3 {
@@ -690,17 +761,23 @@ final class AccountStore: ObservableObject {
                 pageItems = next.items
             }
             for item in pageItems {
-                if item.id == cloudFavorites.first?.id { overlapped = true; break }
-                if isRemovedFav(item.id) { continue }
+                if knownIds.contains(item.id) { overlapped = true; break }
+                if isRemovedFav(item.id) || !freshIds.insert(item.id).inserted { continue }
                 fresh.append(item)
             }
             if overlapped { break }
         }
         if overlapped {
-            cloudFavorites = fresh + cloudFavorites
-            cloudTotal = res.total
-            syncFavoritesCount(res.total)
-            persistCloudSnapshot()
+            if !fresh.isEmpty {
+                cloudFavorites = fresh + cloudFavorites
+            }
+            ensurePinnedAdditionsInHead()
+            let nextTotal = max(res.total, cloudFavorites.count)
+            if !fresh.isEmpty || nextTotal != cloudTotal {
+                cloudTotal = nextTotal
+                syncFavoritesCount(nextTotal)
+                persistCloudSnapshot()
+            }
         } else {
             cloudFavorites = []; cloudPage = 0; cloudTotal = 0; cloudPageSize = 0; cloudAllFetched = false; folderBulkDone = []
             await loadCloudPage()
@@ -723,9 +800,10 @@ final class AccountStore: ObservableObject {
         var serverIds = Set<String>()
         for p in 1...totalPages { for item in fetched[p] ?? [] { serverIds.insert(item.id) } }
         let before = cloudFavorites.count
-        cloudFavorites = cloudFavorites.filter { serverIds.contains($0.id) }
-        cloudTotal = serverTotal
-        syncFavoritesCount(serverTotal)
+        cloudFavorites = cloudFavorites.filter { serverIds.contains($0.id) || addedFavPins[$0.id] != nil }
+        ensurePinnedAdditionsInHead()
+        cloudTotal = max(serverTotal, cloudFavorites.count)
+        syncFavoritesCount(cloudTotal)
         if cloudFavorites.count >= serverTotal { cloudAllFetched = true }
         if cloudFavorites.count != before { persistCloudSnapshot() }
         // The shrink may coincide with additions at the head (the
@@ -775,6 +853,7 @@ final class AccountStore: ObservableObject {
             cloudPage += 1
             let known = Set(cloudFavorites.map(\.id))
             cloudFavorites += res.items.filter { !known.contains($0.id) && !isRemovedFav($0.id) }
+            ensurePinnedAdditionsInHead()
             persistCloudSnapshot()
         } catch { /* keep cache */ }
     }
@@ -910,7 +989,16 @@ final class AccountStore: ObservableObject {
             let rebuildFromBuffer: () -> Void = {
                 var waveMerged: [Comic] = []
                 var waveSeen = Set<String>()
+                // Keep active in-app additions pinned at the head so a stale
+                // host pass never makes a newly favorited comic disappear.
+                let activePins = self.addedFavPins.values
+                    .filter { !self.isRemovedFav($0.comic.id) }
+                    .sorted { $0.addedAt > $1.addedAt }
+                    .map(\.comic)
                 if isFullPass {
+                    for pin in activePins where waveSeen.insert(pin.id).inserted {
+                        waveMerged.append(pin)
+                    }
                     // Full pass: place any cached items not yet covered by
                     // buffered pages first so count never drops mid-load, then
                     // append buffered pages in strict ascending page order so
@@ -1041,6 +1129,7 @@ final class AccountStore: ObservableObject {
         folderItems = [:]; folderTotals = [:]; folderPages = [:]
         clearTombstones(for: outgoing)
         clearRemovedFavs(for: outgoing)
+        clearAddedFavs(for: outgoing)
         UserDefaults.standard.removeObject(forKey: cloudKey)
         UserDefaults.standard.removeObject(forKey: statsKey)
     }
