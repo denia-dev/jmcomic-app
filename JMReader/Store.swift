@@ -194,7 +194,9 @@ final class AccountStore: ObservableObject {
     @Published private(set) var cloudFavorites: [Comic] = []
     @Published private(set) var cloudTotal = 0
     @Published private(set) var cloudLoading = false
-    private var cloudBulkLoading = false
+    /// Published so FavoritesView can show bulk-load progress; the
+    /// load used to run invisibly and looked stuck (2026-12-15 report).
+    @Published private(set) var cloudBulkLoading = false
     /// The store-owned bulk-load task (see loadAllCloud). Kept here so
     /// the load outlives whichever view happened to trigger it.
     private var cloudBulkTask: Task<Void, Never>?
@@ -589,6 +591,15 @@ final class AccountStore: ObservableObject {
         cloudPage = snap.pages
         cloudPageSize = snap.pageSize
         cloudAllFetched = snap.allFetched
+        // Self-heal: a snapshot claiming completeness while holding far
+        // fewer items than the server total is a half-load persisted by
+        // the old completion rule (failed pages counted as converged).
+        // Distrust the flag so the next ensure/reconcile re-runs the
+        // union loader. Locally removed favorites legitimately explain
+        // a small shortfall, hence the tombstone allowance.
+        if snap.allFetched, snap.items.count + removedFavTombstones.count < snap.total {
+            cloudAllFetched = false
+        }
     }
 
     /// Reset only when the signed-in account changes. Warm cache (memory or disk)
@@ -715,7 +726,7 @@ final class AccountStore: ObservableObject {
         // Direct perform, NOT loadAllCloud(): this is called from
         // loadCloudPage, which the bulk task itself calls — joining
         // the store task from inside it would wait on itself forever.
-        await performLoadAllCloud()
+        await performLoadAllCloud(fromPageLoad: true)
     }
 
     func loadCloudPage() async {
@@ -773,8 +784,14 @@ final class AccountStore: ObservableObject {
     }
 
     /// Load every remaining page CONCURRENTLY (sequential paging was the slow part).
-    private func performLoadAllCloud() async {
+    /// fromPageLoad: repairCloudHoles calls this from inside
+    /// loadCloudPage, where cloudLoading is already true (held by the
+    /// caller) — waiting for it would wait on ourselves.
+    private func performLoadAllCloud(fromPageLoad: Bool = false) async {
         if cloudFolderId != "0" {
+            guard !cloudBulkLoading else { return }
+            cloudBulkLoading = true
+            defer { cloudBulkLoading = false }
             // Non-default folders: page through everything, then pass
             // again from page 1 while the count is short of the total —
             // the same shifting-snapshot holes as the default folder,
@@ -795,12 +812,23 @@ final class AccountStore: ObservableObject {
                 if displayedCloud.count <= before { break }
                 folderPages[fid] = 0
             }
-            folderBulkDone.insert(fid)
+            // Only a genuinely complete folder counts as done; marking
+            // a short folder done froze it half-loaded (same lesson as
+            // the default folder's completion rule below).
+            if displayedCloudFullyLoaded { folderBulkDone.insert(fid) }
             return
         }
         // Two view tasks can ask for this at once; overlapping runs used to
         // interleave their mutations of the published favorites array.
-        guard !cloudBulkLoading, !cloudLoading else { return }
+        guard !cloudBulkLoading else { return }
+        // A single-page load may be in flight (sort toggled mid-load);
+        // wait for it instead of silently abandoning the bulk load.
+        var waited = 0
+        while cloudLoading, !fromPageLoad, waited < 25 {
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            waited += 1
+        }
+        guard !cloudBulkLoading, !cloudLoading || fromPageLoad else { return }
         cloudBulkLoading = true
         defer { cloudBulkLoading = false }
         if cloudFavorites.isEmpty { await loadCloudPage() }
@@ -848,12 +876,26 @@ final class AccountStore: ObservableObject {
             }
             if pages.isEmpty { break }
             let seenBefore = serverSeen.count
+            // Pages that failed every retry are ABSENT from the fetch
+            // result. A pass with absent pages proves nothing about
+            // convergence — the old rule counted a fully-failed pass
+            // as "no new ids, complete" and persisted a half list as
+            // allFetched (2026-12-15 report). Track absences per pass.
+            var failedPages = 0
             if favSortNewest {
-                let fetched = await fetchFavoritePages(pages)
-                for p in pages {
-                    for item in fetched[p] ?? [] where serverSeen.insert(item.id).inserted && !isRemovedFav(item.id) {
-                        merged.append(item)
+                // Chunked like the earliest branch so progress publishes
+                // per wave (~4 publishes for 55 pages, not per item).
+                for chunkStart in stride(from: 0, to: pages.count, by: 16) {
+                    let chunk = Array(pages[chunkStart..<min(chunkStart + 16, pages.count)])
+                    let fetched = await fetchFavoritePages(chunk)
+                    failedPages += chunk.count - fetched.count
+                    for p in chunk {
+                        for item in fetched[p] ?? [] where serverSeen.insert(item.id).inserted && !isRemovedFav(item.id) {
+                            merged.append(item)
+                        }
                     }
+                    if merged.count != cloudFavorites.count { cloudFavorites = merged }
+                    if serverSeen.count >= cloudTotal { complete = true; break }
                 }
             } else {
                 // Earliest-first display reverses the whole list, so
@@ -869,9 +911,10 @@ final class AccountStore: ObservableObject {
                 // Completeness follows the serverSeen rule above.
                 var buffered: [Int: [Comic]] = [:]
                 let descending = pages.sorted(by: >)
-                for chunkStart in stride(from: 0, to: descending.count, by: 8) {
-                    let chunk = Array(descending[chunkStart..<min(chunkStart + 8, descending.count)])
+                for chunkStart in stride(from: 0, to: descending.count, by: 16) {
+                    let chunk = Array(descending[chunkStart..<min(chunkStart + 16, descending.count)])
                     let fetched = await fetchFavoritePages(chunk)
+                    failedPages += chunk.count - fetched.count
                     for (p, items) in fetched { buffered[p] = items }
                     for p in pages {
                         for item in buffered[p] ?? [] where serverSeen.insert(item.id).inserted && !isRemovedFav(item.id) {
@@ -883,7 +926,13 @@ final class AccountStore: ObservableObject {
                 }
             }
             if serverSeen.count >= cloudTotal { complete = true; break }
-            if serverSeen.count == seenBefore { complete = true; break } // converged: a full pass surfaced no new ids
+            // Converged ONLY when every page actually returned and a
+            // full pass surfaced no new ids. With failed pages, loop
+            // again (next pass re-fetches all pages); if passes run
+            // out with failures outstanding, complete stays false, the
+            // snapshot persists allFetched=false, and the next profile
+            // visit resumes via reconcile/loadAllCloud.
+            if failedPages == 0, serverSeen.count == seenBefore { complete = true; break }
         }
         if merged.count != cloudFavorites.count { cloudFavorites = merged }
         cloudPage = totalPages
@@ -891,24 +940,32 @@ final class AccountStore: ObservableObject {
         persistCloudSnapshot()
     }
 
-    /// Fetch a set of default-folder favorites pages in waves of 8
+    /// Fetch a set of default-folder favorites pages in waves of 16
     /// (firing all ~54 pages at once bursts the network stack and the
-    /// decrypt queue, and the stall lands right on the profile page).
-    /// A page whose request fails is retried once; a page that still
-    /// fails is ABSENT from the result — never present-but-empty — so
-    /// a hole is distinguishable from a genuinely empty page.
+    /// decrypt queue, and the stall lands right on the profile page;
+    /// 8 was needlessly slow on a healthy network — 16 small JSON
+    /// responses per wave is still well bounded, ~4 waves for a
+    /// 55-page account). A page whose request fails is retried twice
+    /// more; a page that still fails is ABSENT from the result —
+    /// never present-but-empty — so a hole is distinguishable from a
+    /// genuinely empty page, and callers must not treat absence as
+    /// convergence.
     private func fetchFavoritePages(_ pages: [Int]) async -> [Int: [Comic]] {
         var out: [Int: [Comic]] = [:]
-        for waveStart in stride(from: 0, to: pages.count, by: 8) {
-            let wave = Array(pages[waveStart..<min(waveStart + 8, pages.count)])
+        for waveStart in stride(from: 0, to: pages.count, by: 16) {
+            let wave = Array(pages[waveStart..<min(waveStart + 16, pages.count)])
             let waveResult = await withTaskGroup(of: (Int, [Comic]?).self, returning: [Int: [Comic]?].self) { group in
                 for p in wave {
                     group.addTask {
-                        if let r = try? await JMClient.shared.favorites(page: p) {
-                            return (p, r.items)
+                        for attempt in 0..<3 {
+                            if let r = try? await JMClient.shared.favorites(page: p) {
+                                return (p, r.items)
+                            }
+                            if attempt < 2 {
+                                try? await Task.sleep(nanoseconds: 300_000_000)
+                            }
                         }
-                        let r2 = try? await JMClient.shared.favorites(page: p)
-                        return (p, r2?.items)
+                        return (p, nil)
                     }
                 }
                 var o: [Int: [Comic]?] = [:]

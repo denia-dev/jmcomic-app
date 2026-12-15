@@ -1079,7 +1079,15 @@ struct FavoritesView: View {
                     if account.isLoggedIn {
                         folderChips
                         sectionTitle("账号收藏")
-                        if shownCloud.isEmpty && !account.cloudLoading {
+                        if account.cloudBulkLoading || account.cloudLoading {
+                            HStack(spacing: 8) {
+                                ProgressView()
+                                Text("正在加载收藏 \(account.displayedCloud.count)/\(account.displayedCloudTotal)")
+                                    .font(.subheadline).foregroundColor(.secondary)
+                            }
+                            .padding(.horizontal, 16).padding(.bottom, 8)
+                        }
+                        if shownCloud.isEmpty && !account.cloudLoading && !account.cloudBulkLoading {
                             Text(favQuery.isEmpty ? "这个收藏夹还没有收藏" : "没有匹配的收藏").foregroundColor(.secondary)
                                 .padding(.horizontal, 16)
                         } else {
@@ -1105,7 +1113,6 @@ struct FavoritesView: View {
                                           }
                                       })
                         }
-                        if account.cloudLoading { ProgressView().padding() }
                     }
                     if !shownLocal.isEmpty {
                         sectionTitle(account.isLoggedIn ? "本地收藏" : "收藏")
@@ -1188,8 +1195,13 @@ struct FavoritesView: View {
 
     private var shownCloud: [Comic] {
         var r = account.displayedCloud.filter(matchesQuery)
-        // 只在全部加载完后才反转，半截数据反转必然是乱的
-        if !sortNewest && account.displayedCloudFullyLoaded { r.reverse() }
+        // Earliest-first always reverses what is loaded: the bulk
+        // loader fetches tail-first and publishes per wave, so the
+        // head of the reversed partial list is genuinely the earliest
+        // favorites. Waiting for full load before reversing showed
+        // newest-first under the earliest label and read as scrambled
+        // (2026-12-15 report); the progress banner covers the rest.
+        if !sortNewest { r.reverse() }
         return r
     }
 
@@ -1373,6 +1385,7 @@ struct DetailView: View {
     @State private var loadFailed = false
     @State private var cloudFav: Bool = false
     @State private var favBusy = false
+    @State private var favAlert: String?
     @State private var tagsExpanded = false
     @State private var idCopied = false
     /// The reader is presented as a full-screen cover, NOT pushed onto the
@@ -1489,8 +1502,32 @@ struct DetailView: View {
         .fullScreenCover(item: $readerRoute) { route in
             ReaderView(route: route)
         }
+        .alert("提示", isPresented: Binding(
+            get: { favAlert != nil },
+            set: { if !$0 { favAlert = nil } })) {
+            Button("好", role: .cancel) { favAlert = nil }
+        } message: {
+            Text(favAlert ?? "")
+        }
         .task { if detail == nil { await load() } }
             }
+
+    /// Favorite failure wording: an expired login (401 / 「請先登入會員」)
+    /// gets its own message so the user knows to sign in again instead
+    /// of tapping a star that silently does nothing.
+    private func favErrorMessage(_ error: Error) -> String {
+        if let e = error as? JMError {
+            switch e {
+            case .http(401):
+                return "登录已失效，请重新登录"
+            case .server(let msg) where msg.contains("登") || msg.contains("會員") || msg.contains("会员"):
+                return "登录已失效，请重新登录"
+            default:
+                break
+            }
+        }
+        return "收藏失败，请重试"
+    }
 
     private func toggleFav() async {
         guard let comic = asComic else { return }
@@ -1503,7 +1540,9 @@ struct DetailView: View {
                 cloudFav = nowFav
                 if nowFav { account.clearRemovedFav(comic.id) }
                 else { account.applyCloudRemoval(aid: comic.id) }
-            } catch { /* leave state */ }
+            } catch {
+                favAlert = favErrorMessage(error)
+            }
         } else {
             library.toggleFavorite(comic)
         }
@@ -1532,7 +1571,9 @@ struct DetailView: View {
                 try await JMClient.shared.favoriteFolderMove(albumId: comic.id, folderId: folderId)
             }
             await account.applyFolderMove(aid: comic.id, toFolder: folderId)
-        } catch { /* leave state */ }
+        } catch {
+            favAlert = favErrorMessage(error)
+        }
     }
 
     private func header(_ d: AlbumDetail) -> some View {
