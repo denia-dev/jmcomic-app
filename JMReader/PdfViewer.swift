@@ -1,21 +1,99 @@
 import SwiftUI
 import PDFKit
 
-/// In-app viewer for downloaded PDF files (system PDFKit, vertical continuous scroll).
+/// In-app viewer for downloaded PDF files (system PDFKit, vertical
+/// continuous scroll). Chrome mirrors the online reader: the system
+/// navigation bar stays hidden, a glass overlay (back / title / page
+/// count on top, page slider at the bottom) toggles on tap.
 struct LocalPdfView: View {
     let url: URL
     let title: String
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var showChrome = true
+    @State private var currentPage = 0
+    @State private var pageCount = 0
+    @State private var sliderValue: Double = 0
+    @State private var jumpTarget: Int?
+    @State private var sliderEditing = false
+    @State private var sliderEditEndedAt = Date.distantPast
 
     var body: some View {
-        PdfKitView(url: url)
-            .ignoresSafeArea(edges: .bottom)
-            .navigationTitle(title)
-            .navigationBarTitleDisplayMode(.inline)
+        ZStack {
+            Color.black.ignoresSafeArea()
+            PdfKitView(url: url,
+                       currentPage: $currentPage,
+                       pageCount: $pageCount,
+                       jumpTarget: $jumpTarget) {
+                withAnimation(.easeInOut(duration: 0.2)) { showChrome.toggle() }
+            }
+            .ignoresSafeArea()
+            if showChrome { chromeOverlay }
+        }
+        .toolbar(.hidden, for: .navigationBar)
+        .toolbar(.hidden, for: .tabBar)
+        .restoreSwipeBack()
+        .swipeAnywhereBack(enabled: !sliderEditing) {
+            if Date().timeIntervalSince(sliderEditEndedAt) > 0.35 { dismiss() }
+        }
+        .onChange(of: currentPage) { page in
+            if !sliderEditing { sliderValue = Double(page) }
+        }
+    }
+
+    private var chromeOverlay: some View {
+        VStack {
+            HStack(spacing: 10) {
+                Button { dismiss() } label: {
+                    Image(systemName: "chevron.left").font(.headline)
+                        .padding(9).glassSurface(Circle(), interactive: true)
+                }
+                Text(title)
+                    .font(.subheadline).lineLimit(1)
+                    .padding(.horizontal, 10).padding(.vertical, 6)
+                    .glassSurface(RoundedRectangle(cornerRadius: 10))
+                Spacer()
+                Text(pageCount == 0 ? "" : "\(currentPage + 1) / \(pageCount)")
+                    .font(.caption)
+                    .padding(.horizontal, 10).padding(.vertical, 6)
+                    .glassSurface(RoundedRectangle(cornerRadius: 10))
+            }
+            .foregroundColor(.white)
+            .padding(.horizontal, 12)
+            Spacer()
+            if pageCount > 0 {
+                HStack(spacing: 10) {
+                    Text("\(currentPage + 1) / \(pageCount)")
+                        .font(.footnote).foregroundColor(accentPink)
+                        .fixedSize()
+                    Slider(value: $sliderValue,
+                           in: 0...Double(max(pageCount - 1, 1)), step: 1) { editing in
+                        sliderEditing = editing
+                        if !editing {
+                            sliderEditEndedAt = Date()
+                            jumpTarget = Int(sliderValue)
+                        }
+                    }
+                    .tint(accentPink)
+                }
+                .font(.subheadline).foregroundColor(.white)
+                .padding(.horizontal, 16).padding(.vertical, 10)
+                .glassSurface(RoundedRectangle(cornerRadius: 30))
+                .padding(.horizontal, 10).padding(.bottom, 8)
+            }
+        }
+        .transition(.opacity)
     }
 }
 
 private struct PdfKitView: UIViewRepresentable {
     let url: URL
+    @Binding var currentPage: Int
+    @Binding var pageCount: Int
+    @Binding var jumpTarget: Int?
+    var onTap: () -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
 
     func makeUIView(context: Context) -> PDFView {
         let view = PDFView()
@@ -24,8 +102,59 @@ private struct PdfKitView: UIViewRepresentable {
         view.displayDirection = .vertical
         view.backgroundColor = .black
         view.document = PDFDocument(url: url)
+        let count = view.document?.pageCount ?? 0
+        DispatchQueue.main.async { pageCount = count }
+
+        let tap = UITapGestureRecognizer(target: context.coordinator,
+                                         action: #selector(Coordinator.handleTap))
+        // Don't steal touches from PDFView's own scroll/zoom gestures;
+        // the tap only toggles the chrome overlay.
+        tap.cancelsTouchesInView = false
+        tap.delegate = context.coordinator
+        view.addGestureRecognizer(tap)
+
+        NotificationCenter.default.addObserver(
+            context.coordinator,
+            selector: #selector(Coordinator.pageChanged(_:)),
+            name: .PDFViewPageChanged, object: view)
         return view
     }
 
-    func updateUIView(_ uiView: PDFView, context: Context) {}
+    func updateUIView(_ uiView: PDFView, context: Context) {
+        context.coordinator.parent = self
+        if let target = jumpTarget,
+           let document = uiView.document,
+           target >= 0, target < document.pageCount,
+           let page = document.page(at: target) {
+            uiView.go(to: page)
+            DispatchQueue.main.async { jumpTarget = nil }
+        }
+    }
+
+    static func dismantleUIView(_ uiView: PDFView, coordinator: Coordinator) {
+        NotificationCenter.default.removeObserver(coordinator)
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var parent: PdfKitView
+
+        init(parent: PdfKitView) { self.parent = parent }
+
+        @objc func handleTap() { parent.onTap() }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+            true
+        }
+
+        @objc func pageChanged(_ note: Notification) {
+            guard let view = note.object as? PDFView,
+                  let document = view.document,
+                  let page = view.currentPage else { return }
+            let index = document.index(for: page)
+            if index != parent.currentPage {
+                DispatchQueue.main.async { self.parent.currentPage = index }
+            }
+        }
+    }
 }

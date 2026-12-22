@@ -141,6 +141,7 @@ struct BookshelfView: View {
     @EnvironmentObject var downloads: DownloadManager
     @EnvironmentObject var library: LibraryStore
     @State private var readerRoute: ReaderRoute?
+    @State private var wnacgRoute: WnacgHistoryEntry?
     @State private var segment = 0        // 0 全部 1 下载 2 导入
     @State private var typeFilter = 0     // 0 全部 1 漫画 2 小说 (全部/导入 segments)
     @State private var dlCategory = "__all__"   // downloads segment: JM category filter
@@ -266,14 +267,32 @@ struct BookshelfView: View {
         }
     }
 
-    /// 最近阅读 = the online reading history (LibraryStore.progress),
-    /// most recent first. This is what the owner asked for on the shelf:
-    /// it must show up from his actual reading, not only after imports.
-    private var recentReads: [(albumId: String, entry: LibraryStore.ProgressEntry)] {
+    /// 最近阅读 merges both sources for display only: JM online history
+    /// (LibraryStore.progress) and 紳士 history (WnacgStore.history),
+    /// most recent first. Storage stays separate per source.
+    private enum RecentRead: Identifiable {
+        case jm(albumId: String, entry: LibraryStore.ProgressEntry)
+        case wnacg(WnacgHistoryEntry)
+        var id: String {
+            switch self {
+            case .jm(let albumId, _): return "jm-" + albumId
+            case .wnacg(let entry): return "wnacg-" + entry.aid
+            }
+        }
+        var time: Double {
+            switch self {
+            case .jm(_, let entry): return entry.updatedAt
+            case .wnacg(let entry): return entry.time
+            }
+        }
+    }
+
+    private var recentReads: [RecentRead] {
         _ = library.progressTick   // refresh after a reader closes
-        return library.progress
-            .map { (albumId: $0.key, entry: $0.value) }
-            .sorted { $0.entry.updatedAt > $1.entry.updatedAt }
+        let jm = library.progress.map { RecentRead.jm(albumId: $0.key, entry: $0.value) }
+        let wnacg = WnacgStore.history().map { RecentRead.wnacg($0) }
+        return (jm + wnacg)
+            .sorted { $0.time > $1.time }
             .prefix(10).map { $0 }
     }
 
@@ -294,6 +313,9 @@ struct BookshelfView: View {
             .navigationTitle("书架")
             .fullScreenCover(item: $readerRoute) { route in
                 ReaderView(route: route)
+            }
+            .fullScreenCover(item: $wnacgRoute) { entry in
+                WnacgReaderView(comic: entry.comic, startPage: entry.page)
             }
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -430,14 +452,19 @@ struct BookshelfView: View {
                             .padding(.horizontal, 16).padding(.top, 10).padding(.bottom, 8)
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(alignment: .top, spacing: 12) {
-                                ForEach(reads, id: \.albumId) { read in
+                                ForEach(reads) { read in
                                     Button {
-                                        readerRoute = ReaderRoute(
-                                            albumId: read.albumId,
-                                            albumName: read.entry.albumName ?? "",
-                                            chapters: [],
-                                            startChapterId: read.entry.chapterId,
-                                            startPage: read.entry.page)
+                                        switch read {
+                                        case .jm(let albumId, let entry):
+                                            readerRoute = ReaderRoute(
+                                                albumId: albumId,
+                                                albumName: entry.albumName ?? "",
+                                                chapters: [],
+                                                startChapterId: entry.chapterId,
+                                                startPage: entry.page)
+                                        case .wnacg(let entry):
+                                            wnacgRoute = entry
+                                        }
                                     } label: {
                                         recentReadCell(read)
                                     }
@@ -565,13 +592,29 @@ struct BookshelfView: View {
         }
     }
 
-    private func recentReadCell(_ read: (albumId: String, entry: LibraryStore.ProgressEntry)) -> some View {
-        RemoteImage(path: ImagePipe.coverPath(albumId: read.albumId))
-            .aspectRatio(3 / 4, contentMode: .fill)
-            .frame(width: 96, height: 128)
-            .clipped()
-            .cornerRadius(10)
-            .shadow(color: .black.opacity(0.18), radius: 5, y: 2)
+    @ViewBuilder
+    private func recentReadCell(_ read: RecentRead) -> some View {
+        switch read {
+        case .jm(let albumId, _):
+            RemoteImage(path: ImagePipe.coverPath(albumId: albumId))
+                .aspectRatio(3 / 4, contentMode: .fill)
+                .frame(width: 96, height: 128)
+                .clipped()
+                .cornerRadius(10)
+                .shadow(color: .black.opacity(0.18), radius: 5, y: 2)
+        case .wnacg(let entry):
+            WnacgCover(url: URL(string: entry.cover), cornerRadius: 10)
+                .frame(width: 96, height: 128)
+                .overlay(alignment: .topLeading) {
+                    Text("紳士")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 5).padding(.vertical, 2)
+                        .background(Capsule().fill(accentPink))
+                        .padding(5)
+                }
+                .shadow(color: .black.opacity(0.18), radius: 5, y: 2)
+        }
     }
 
     @ViewBuilder
