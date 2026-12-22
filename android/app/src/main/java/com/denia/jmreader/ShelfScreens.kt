@@ -425,11 +425,15 @@ private fun DownloadCell(file: File, context: android.content.Context, onOpen: (
     onToggle: () -> Unit = {}) {
     val albumId = DownloadManager.albumIdOf(context, file)
     val category = DownloadManager.categoryOf(context, file)
+    val isWnacg = DownloadManager.sourceOf(context, file) == "wnacg"
+    val pages = DownloadManager.pagesOf(context, file)
     Column(Modifier.combinedClickable(
         onClick = { if (selecting) onToggle() else onOpen() },
         onLongClick = if (selecting) null else onLongPress)) {
         Box {
-            if (albumId.isNotEmpty()) {
+            if (isWnacg) {
+                WnacgCover(DownloadManager.coverOf(context, file), Modifier.fillMaxWidth())
+            } else if (albumId.isNotEmpty()) {
                 CoverImage(albumId, Modifier.fillMaxWidth())
             } else {
                 PlaceholderCover("PDF")
@@ -439,7 +443,12 @@ private fun DownloadCell(file: File, context: android.content.Context, onOpen: (
         Spacer(Modifier.height(5.dp))
         Text(DownloadManager.titleOf(context, file), fontSize = 12.sp, maxLines = 2,
             lineHeight = 15.sp, modifier = Modifier.fillMaxWidth())
-        Text(if (category.isNotEmpty()) category else "JM 下载", fontSize = 10.sp,
+        Text(when {
+                isWnacg && pages > 0 -> "紳士漫畫 · $pages 页"
+                isWnacg -> "紳士下载"
+                category.isNotEmpty() -> category
+                else -> "JM 下载"
+            }, fontSize = 10.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
     }
 }

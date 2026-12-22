@@ -162,9 +162,12 @@ fun ReadingStatsCard() {
         Column(Modifier.padding(16.dp)) {
             Text("阅读统计", fontWeight = FontWeight.Bold)
             Spacer(Modifier.height(10.dp))
-            Row {
+            if (ReadingStats.albumCount == 0) {
+                Text("开始阅读后，这里会统计你读过的漫画、章节和时长",
+                    fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            } else Row {
                 listOf("读过" to "${ReadingStats.albumCount} 本", "章节" to "${ReadingStats.chapterCount} 话",
-                    "页数" to "${ReadingStats.pagesRead}", "时长" to fmtSeconds(ReadingStats.secondsRead)).forEach { (lb, v) ->
+                    "页数" to "${ReadingStats.pagesRead} 页", "时长" to fmtSeconds(ReadingStats.secondsRead)).forEach { (lb, v) ->
                     Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
                         Text(lb, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         Text(v, fontSize = 15.sp, fontWeight = FontWeight.Bold, color = Pink,
@@ -172,7 +175,7 @@ fun ReadingStatsCard() {
                     }
                 }
             }
-            Text("从这版开始统计，本机记录", fontSize = 11.sp,
+            if (ReadingStats.albumCount > 0) Text("本机记录", fontSize = 11.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 8.dp))
         }
     }
@@ -939,13 +942,14 @@ fun DownloadsScreen(router: Router) {
                 DownloadManager.tasks.forEach { t ->
                     Column(Modifier.padding(vertical = 8.dp)) {
                         Text(t.title, fontSize = 14.sp, maxLines = 1)
+                        if (t.source == "wnacg") Text("紳士漫畫", fontSize = 11.sp, color = Pink)
                         Text(when (t.state) {
                             DownloadManager.State.RUNNING -> "下载中 ${t.done}/${t.total} 页"
                             DownloadManager.State.DONE -> "已完成（也在系统下载/JMReader 里）"
                             DownloadManager.State.FAILED -> "失败" + (t.error?.let { "：$it" } ?: "")
                         }, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         if (t.state == DownloadManager.State.FAILED) {
-                            TextButton(onClick = { DownloadManager.enqueue(context, t.album) }) { Text("继续", color = Pink) }
+                            TextButton(onClick = { DownloadManager.retry(context, t) }) { Text("继续", color = Pink) }
                         }
                         if (t.state == DownloadManager.State.RUNNING && t.total > 0) {
                             LinearProgressIndicator(progress = { t.done.toFloat() / t.total }, color = Pink,
@@ -966,9 +970,20 @@ fun DownloadsScreen(router: Router) {
                         .padding(vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    if (DownloadManager.sourceOf(context, f) == "wnacg") {
+                        WnacgCover(DownloadManager.coverOf(context, f), Modifier.width(40.dp))
+                        Spacer(Modifier.width(10.dp))
+                    } else {
+                        CoverImage(DownloadManager.albumIdOf(context, f), Modifier.width(40.dp))
+                        Spacer(Modifier.width(10.dp))
+                    }
                     Column(Modifier.weight(1f)) {
                         Text(DownloadManager.titleOf(context, f), fontSize = 13.sp, maxLines = 1)
-                        Text("%.1f MB".format(f.length() / 1048576.0), fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        val src = if (DownloadManager.sourceOf(context, f) == "wnacg") "紳士漫畫" else "JM"
+                        val pg = DownloadManager.pagesOf(context, f)
+                        Text(src + (if (pg > 0) " · $pg 页" else "") +
+                            " · %.1f MB".format(f.length() / 1048576.0),
+                            fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     TextButton(onClick = { DownloadManager.share(context, f) }) { Text("分享", color = Pink) }
                     TextButton(onClick = { DownloadManager.forgetMeta(context, f.name); f.delete(); files = DownloadManager.files(context) }) { Text("删除") }

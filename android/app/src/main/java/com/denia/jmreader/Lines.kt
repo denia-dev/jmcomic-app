@@ -17,12 +17,16 @@ import org.json.JSONObject
 object Lines {
     data class Line(val host: String, val name: String)
 
+    // Built-in snapshot synced 2026-12-22 to the official 5 lines plus
+    // cdnbtd.cc (officially retired but fastest on the user's network,
+    // kept like the CF fallback list keeps it).
     val BUILTIN_API = listOf(
-        Line("www.cdnhjk.net", "线路1"),
+        Line("www.cdnutc.club", "线路1"),
         Line("www.cdnutc.cc", "线路2"),
         Line("www.cdngwc.net", "线路3"),
         Line("www.cdngwc.club", "线路4"),
         Line("www.cdnutc.me", "线路5"),
+        Line("www.cdnbtd.cc", "线路6"),
     )
     val BUILTIN_IMG = listOf(
         "cdn-msp2.jmapiproxy1.cc", "cdn-msp3.jmapiproxy1.cc", "cdn-msp3.jmapiproxy3.cc",
@@ -60,7 +64,12 @@ object Lines {
                 val h = o.optString("host")
                 if (h.isEmpty()) null else Line(h, o.optString("name", h))
             }
-            if (lines.isNotEmpty()) apiPool = lines
+            if (lines.isNotEmpty()) {
+                // Merge-only: a persisted pool from an older build must
+                // still pick up newly synced built-in lines.
+                val missing = BUILTIN_API.filter { b -> lines.none { it.host == b.host } }
+                apiPool = lines + missing
+            }
         } catch (e: Exception) {}
         try {
             val arr = JSONArray(p.getString("imgPool", "[]") ?: "[]")

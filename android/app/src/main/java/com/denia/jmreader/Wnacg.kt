@@ -1,6 +1,8 @@
 package com.denia.jmreader
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.content.SharedPreferences
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -24,6 +26,8 @@ import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -42,6 +46,7 @@ import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -250,6 +255,21 @@ object WnacgClient {
         }.toList()
         if (urls.isEmpty()) throw Exception("页图解析失败")
         return urls
+    }
+
+    /** Fetch one page image as a bitmap for the download pipeline.
+     *  紳士 pages are plain webp/jpeg (no JM scrambling), decoded as-is. */
+    suspend fun fetchPageBitmap(url: String): Bitmap = withContext(Dispatchers.IO) {
+        val req = Request.Builder().url(url)
+            .header("User-Agent", UA)
+            .header("Referer", "$BASE/")
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) throw Exception("请求失败 ${resp.code}")
+            val bytes = resp.body?.bytes() ?: throw Exception("空响应")
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                ?: throw Exception("图片解码失败")
+        }
     }
 
     fun parseList(html: String): List<WnacgComic> {
@@ -669,6 +689,11 @@ fun WnacgDetailScreen(dest: WnacgDetailDest, router: Router) {
     var favourited by remember(comic.aid, rev) { mutableStateOf(WnacgStore.isFavourite(comic.aid)) }
     val lastPage = remember(comic.aid, rev) { WnacgStore.lastPage(comic.aid) }
     var info by remember(comic.aid) { mutableStateOf<WnacgDetailInfo?>(null) }
+    val context = LocalContext.current
+    val dlTask = DownloadManager.taskFor("wnacg-${comic.aid}")
+    var downloaded by remember(comic.aid, dlTask?.state) {
+        mutableStateOf(DownloadManager.isDownloaded(context, "wnacg-${comic.aid}"))
+    }
     LaunchedEffect(comic.aid) {
         // Best effort: category/uploader/tags/intro fill in when the
         // detail HTML arrives; failure never blocks reading.
@@ -737,6 +762,59 @@ fun WnacgDetailScreen(dest: WnacgDetailDest, router: Router) {
                                 else Icons.Default.FavoriteBorder,
                                 contentDescription = "收藏", tint = Pink,
                                 modifier = Modifier.size(24.dp))
+                        }
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
+                // Download whole book to PDF (iOS build 108 placement:
+                // below the read/favourite row, same state language).
+                when {
+                    downloaded || dlTask?.state == DownloadManager.State.DONE -> {
+                        Surface(shape = RoundedCornerShape(12.dp),
+                            color = Color(0xFF2ECC71).copy(alpha = 0.15f),
+                            modifier = Modifier.fillMaxWidth().height(48.dp)) {
+                            Row(horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.fillMaxSize()) {
+                                Icon(Icons.Default.CheckCircle, contentDescription = null,
+                                    tint = Color(0xFF2ECC71), modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("已下载", color = Color(0xFF2ECC71),
+                                    fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                    dlTask?.state == DownloadManager.State.RUNNING -> {
+                        Column {
+                            Text(if (dlTask.total > 0)
+                                    "下载中 ${dlTask.done}/${dlTask.total} 页" else "下载中…",
+                                fontSize = 13.sp, color = Pink)
+                            if (dlTask.total > 0) {
+                                LinearProgressIndicator(
+                                    progress = { dlTask.done.toFloat() / dlTask.total },
+                                    color = Pink,
+                                    modifier = Modifier.fillMaxWidth().padding(top = 6.dp))
+                            }
+                        }
+                    }
+                    else -> {
+                        OutlinedButton(
+                            onClick = {
+                                DownloadManager.enqueueWnacg(context, comic,
+                                    info?.categoryName ?: "")
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth().height(48.dp)) {
+                            Icon(Icons.Default.Download, contentDescription = null,
+                                tint = Pink, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(if (dlTask?.state == DownloadManager.State.FAILED)
+                                    "下载失败，点击重试" else "下载全本",
+                                color = Pink, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                        }
+                        if (dlTask?.state == DownloadManager.State.FAILED && dlTask.error != null) {
+                            Text(dlTask.error!!, fontSize = 12.sp, color = Pink,
+                                modifier = Modifier.padding(top = 6.dp))
                         }
                     }
                 }
@@ -815,11 +893,16 @@ fun WnacgReaderScreen(dest: WnacgReaderDest, router: Router) {
             urls = WnacgClient.pageUrls(comic.aid)
             currentPage = dest.startPage.coerceIn(1, maxOf(1, urls.size))
             WnacgStore.record(comic, currentPage)
+            ReadingStats.recordChapter("wnacg-${comic.aid}", "wnacg-${comic.aid}")
+            ReadingStats.recordPage("wnacg-${comic.aid}", currentPage - 1, urls.size)
             if (currentPage > 1) listState.scrollToItem(currentPage - 1)
         } catch (e: CancellationException) { throw e }
         catch (e: Exception) { loadFailed = true }
     }
     LaunchedEffect(comic.aid) { if (urls.isEmpty()) load() }
+    LaunchedEffect(comic.aid) {
+        while (true) { delay(10_000); ReadingStats.addSeconds(10) }
+    }
 
     // Track the topmost visible page for the chrome counter + history.
     val firstVisible by remember { derivedStateOf { listState.firstVisibleItemIndex } }
@@ -829,6 +912,7 @@ fun WnacgReaderScreen(dest: WnacgReaderDest, router: Router) {
             if (p != currentPage) {
                 currentPage = p
                 WnacgStore.record(comic, p)
+                ReadingStats.recordPage("wnacg-${comic.aid}", p - 1, urls.size)
             }
         }
     }

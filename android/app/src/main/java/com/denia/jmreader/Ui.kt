@@ -150,9 +150,19 @@ fun ErrorText(msg: String, onRetry: (() -> Unit)? = null) {
 // ---------- downloads (pages staged to disk first, then streamed into a PDF) ----------
 object DownloadManager {
     enum class State { RUNNING, DONE, FAILED }
-    class Task(val album: JmApi.Album, state0: State, done0: Int, total0: Int) {
-        val albumId: String = album.id
-        val title: String = album.name
+    /** One download job. [album] is set for JM jobs, [wnacg] for 紳士 jobs;
+     *  [albumId] is the record id — 紳士 ids carry a "wnacg-" prefix so the
+     *  two sources can never collide (iOS build 108 semantics). */
+    class Task(
+        val album: JmApi.Album?,
+        val wnacg: WnacgComic?,
+        val category: String,
+        state0: State, done0: Int, total0: Int,
+    ) {
+        val albumId: String = wnacg?.let { "wnacg-${it.aid}" } ?: album!!.id
+        val title: String = wnacg?.title ?: album!!.name
+        val source: String = if (wnacg != null) "wnacg" else "jm"
+        val cover: String = wnacg?.cover ?: ""
         var state by androidx.compose.runtime.mutableStateOf(state0)
         var done by androidx.compose.runtime.mutableIntStateOf(done0)
         var total by androidx.compose.runtime.mutableIntStateOf(total0)
@@ -165,28 +175,49 @@ object DownloadManager {
     private fun meta(context: Context): SharedPreferences =
         context.getSharedPreferences(META_PREFS, Context.MODE_PRIVATE)
 
+    private fun metaObj(context: Context, file: File): JSONObject? =
+        meta(context).getString(file.name, null)?.let { runCatching { JSONObject(it) }.getOrNull() }
+
     fun albumIdOf(context: Context, file: File): String =
-        meta(context).getString(file.name, null)?.let { runCatching { JSONObject(it).optString("albumId") }.getOrNull() }
-            ?.takeIf { it.isNotEmpty() } ?: file.name.substringBefore('_')
+        metaObj(context, file)?.optString("albumId")?.takeIf { it.isNotEmpty() }
+            ?: file.name.substringBefore('_')
 
     fun titleOf(context: Context, file: File): String =
-        meta(context).getString(file.name, null)?.let { runCatching { JSONObject(it).optString("title") }.getOrNull() }
-            ?.takeIf { it.isNotEmpty() } ?: file.name.substringAfter('_', file.name).substringBeforeLast('.')
+        metaObj(context, file)?.optString("title")?.takeIf { it.isNotEmpty() }
+            ?: file.name.substringAfter('_', file.name).substringBeforeLast('.')
 
     fun categoryOf(context: Context, file: File): String =
-        meta(context).getString(file.name, null)?.let { runCatching { JSONObject(it).optString("category") }.getOrNull() } ?: ""
+        metaObj(context, file)?.optString("category") ?: ""
 
-    fun saveMeta(context: Context, file: File, albumId: String, title: String) {
-        val old = meta(context).getString(file.name, "{}") ?: "{}"
-        val obj = runCatching { JSONObject(old) }.getOrDefault(JSONObject())
+    /** "wnacg" for 紳士 downloads, "jm" otherwise (old records have no
+     *  source field and are JM by definition). */
+    fun sourceOf(context: Context, file: File): String =
+        metaObj(context, file)?.optString("source")?.takeIf { it.isNotEmpty() }
+            ?: if (albumIdOf(context, file).startsWith("wnacg-")) "wnacg" else "jm"
+
+    fun coverOf(context: Context, file: File): String =
+        metaObj(context, file)?.optString("cover") ?: ""
+
+    fun pagesOf(context: Context, file: File): Int =
+        metaObj(context, file)?.optInt("pages") ?: 0
+
+    fun saveMeta(context: Context, file: File, albumId: String, title: String,
+                 source: String = "jm", cover: String = "", pages: Int = 0,
+                 category: String = "") {
+        val obj = metaObj(context, file) ?: JSONObject()
         obj.put("albumId", albumId)
         obj.put("title", title)
+        obj.put("source", source)
+        if (cover.isNotEmpty()) obj.put("cover", cover)
+        if (pages > 0) obj.put("pages", pages)
+        if (category.isNotEmpty() && obj.optString("category").isEmpty()) {
+            obj.put("category", category)
+        }
         meta(context).edit().putString(file.name, obj.toString()).apply()
     }
 
     fun setCategory(context: Context, file: File, category: String) {
-        val old = meta(context).getString(file.name, "{}") ?: "{}"
-        val obj = runCatching { JSONObject(old) }.getOrDefault(JSONObject())
+        val obj = metaObj(context, file) ?: JSONObject()
         obj.put("category", category)
         meta(context).edit().putString(file.name, obj.toString()).apply()
     }
@@ -208,6 +239,11 @@ object DownloadManager {
         if (stale.isNotEmpty()) meta(context).edit().also { edit -> stale.forEach(edit::remove) }.apply()
         return result
     }
+
+    fun taskFor(albumId: String): Task? = tasks.firstOrNull { it.albumId == albumId }
+
+    fun isDownloaded(context: Context, albumId: String): Boolean =
+        files(context).any { albumIdOf(context, it) == albumId }
 
     fun share(context: Context, file: File) {
         val uri: Uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
@@ -242,75 +278,120 @@ object DownloadManager {
     }
 
     fun enqueue(context: Context, album: JmApi.Album) {
-        val existing = tasks.firstOrNull { it.albumId == album.id }
+        val existing = taskFor(album.id)
         if (existing?.state == State.RUNNING) return
-        val task = existing ?: Task(album, State.RUNNING, 0, 0).also { tasks.add(0, it) }
+        val task = existing ?: Task(album, null, "", State.RUNNING, 0, 0).also { tasks.add(0, it) }
+        run(context, task) {
+            val detail = JmApi.album(album.id)
+            val chapters = parseSeries(detail, album.id)
+            val chapterImages: List<List<String>> = coroutineScope {
+                chapters.map { (cid, _) ->
+                    async {
+                        val ch = JmApi.chapter(cid)
+                        val imgs = ch.optJSONArray("images")
+                        (0 until (imgs?.length() ?: 0)).map { imgs!!.optString(it) }
+                    }
+                }.awaitAll()
+            }
+            val pages = mutableListOf<Pair<String, String>>()
+            chapters.zip(chapterImages).forEach { (ref, files) ->
+                files.forEach { pages.add(ref.first to it) }
+            }
+            pages.map { (cid, f) -> suspend { Descramble.decode(JmApi.fetchPhoto(cid, f), cid, f) } }
+        }
+    }
+
+    fun enqueueWnacg(context: Context, comic: WnacgComic, category: String = "") {
+        val id = "wnacg-${comic.aid}"
+        val existing = taskFor(id)
+        if (existing?.state == State.RUNNING) return
+        val task = existing ?: Task(null, comic, category, State.RUNNING, 0, 0)
+            .also { tasks.add(0, it) }
+        run(context, task) {
+            WnacgClient.pageUrls(comic.aid).map { url ->
+                suspend { WnacgClient.fetchPageBitmap(url) }
+            }
+        }
+    }
+
+    /** Source-aware retry for the downloads page. */
+    fun retry(context: Context, task: Task) {
+        when {
+            task.wnacg != null -> enqueueWnacg(context, task.wnacg, task.category)
+            task.album != null -> enqueue(context, task.album)
+        }
+    }
+
+    /** Shared pipeline: resolve page fetchers, stage each page to a JPEG on
+     *  disk (8-way parallel, 3 attempts per page; pages already on disk are
+     *  skipped so a retry resumes), then stream the staged pages into a PDF.
+     *  A page that still fails after retries fails the whole job with an
+     *  explicit missing-page report — never a silently incomplete PDF
+     *  marked done (iOS build 108 semantics). */
+    private fun run(context: Context, task: Task,
+                    resolve: suspend () -> List<suspend () -> Bitmap>) {
         task.state = State.RUNNING
         task.error = null
         val appCtx = context.applicationContext
         scope.launch {
             try {
-                val detail = JmApi.album(album.id)
-                val chapters = parseSeries(detail, album.id)
-                val chapterImages: List<List<String>> = coroutineScope {
-                    chapters.map { (cid, _) ->
-                        async {
-                            val ch = JmApi.chapter(cid)
-                            val imgs = ch.optJSONArray("images")
-                            (0 until (imgs?.length() ?: 0)).map { imgs!!.optString(it) }
-                        }
-                    }.awaitAll()
-                }
-                val pages = mutableListOf<Pair<String, String>>()
-                chapters.zip(chapterImages).forEach { (ref, files) ->
-                    files.forEach { pages.add(ref.first to it) }
-                }
-                val stage = stagingDir(appCtx, album.id)
-                val counter = AtomicInteger(pages.indices.count { pageFile(stage, it).let { f -> f.exists() && f.length() > 0 } })
-                withContext(Dispatchers.Main) { task.total = pages.size; task.done = counter.get() }
-                // Stage 1: fetch + descramble each page to a JPEG on disk (8-way parallel,
-                // 3 attempts per page with a short backoff). Pages already on disk are
-                // skipped, so a failed or killed download resumes where it stopped
-                // instead of starting over.
+                val fetchers = resolve()
+                if (fetchers.isEmpty()) throw IllegalStateException("没有可下载的页面")
+                val stage = stagingDir(appCtx, task.albumId)
+                val counter = AtomicInteger(
+                    fetchers.indices.count { pageFile(stage, it).let { f -> f.exists() && f.length() > 0 } })
+                withContext(Dispatchers.Main) { task.total = fetchers.size; task.done = counter.get() }
+                val missing = java.util.Collections.synchronizedList(mutableListOf<Int>())
                 val sem = Semaphore(8)
                 coroutineScope {
-                    pages.mapIndexed { idx, (cid, f) ->
+                    fetchers.mapIndexed { idx, fetch ->
                         async {
                             val out = pageFile(stage, idx)
-                            if (out.exists() && out.length() > 0) return@async
-                            sem.withPermit {
-                                var lastErr: Exception? = null
-                                var ok = false
-                                var attempt = 0
-                                while (!ok && attempt < 3) {
-                                    attempt++
-                                    try {
-                                        val bytes = JmApi.fetchPhoto(cid, f)
-                                        val bmp = Descramble.decode(bytes, cid, f)
-                                        out.outputStream().buffered().use { bmp.compress(Bitmap.CompressFormat.JPEG, 88, it) }
-                                        if (!bmp.isRecycled) bmp.recycle()
-                                        ok = true
-                                    } catch (e: Exception) {
-                                        lastErr = e
-                                        if (!ok && attempt < 3) kotlinx.coroutines.delay(300L * attempt)
+                            if (!(out.exists() && out.length() > 0)) {
+                                sem.withPermit {
+                                    var ok = false
+                                    var attempt = 0
+                                    while (!ok && attempt < 3) {
+                                        attempt++
+                                        try {
+                                            val bmp = fetch()
+                                            out.outputStream().buffered().use {
+                                                bmp.compress(Bitmap.CompressFormat.JPEG, 88, it)
+                                            }
+                                            if (!bmp.isRecycled) bmp.recycle()
+                                            ok = out.exists() && out.length() > 0
+                                        } catch (e: Exception) {
+                                            if (attempt < 3) kotlinx.coroutines.delay(300L * attempt)
+                                        }
+                                    }
+                                    if (!ok) {
+                                        out.delete()
+                                        missing.add(idx)
                                     }
                                 }
-                                if (!ok) throw lastErr ?: IllegalStateException("page failed")
                             }
                             val n = counter.incrementAndGet()
                             withContext(Dispatchers.Main) { task.done = n }
                         }
                     }.awaitAll()
                 }
-                // Stage 2: assemble the PDF one page at a time from disk, so a long book
-                // no longer sits in memory as raw bitmaps before anything is written.
-                val outFile = File(dir(appCtx), "${album.id}_${album.name.replace(Regex("[\\\\/:*?\"<>|]"), "_").take(40)}.pdf")
+                if (missing.isNotEmpty()) {
+                    val shown = missing.sorted().take(8).joinToString("、") { "第 ${it + 1} 页" }
+                    val more = if (missing.size > 8) "…" else ""
+                    throw IllegalStateException(
+                        "下载失败：缺 ${missing.size} 页（$shown$more），检查网络后重试")
+                }
+                // Assemble the PDF one page at a time from disk, so a long
+                // book never sits in memory as raw bitmaps.
+                val safeTitle = task.title.replace(Regex("[\\\\/:*?\"<>|]"), "_").take(40)
+                val outFile = File(dir(appCtx), "${task.albumId}_$safeTitle.pdf")
                 val doc = android.graphics.pdf.PdfDocument()
                 try {
-                    for (idx in pages.indices) {
+                    for (idx in fetchers.indices) {
                         val bmp = BitmapFactory.decodeFile(pageFile(stage, idx).absolutePath)
                             ?: throw IllegalStateException("bad page $idx")
-                        val info = android.graphics.pdf.PdfDocument.PageInfo.Builder(bmp.width, bmp.height, idx + 1).create()
+                        val info = android.graphics.pdf.PdfDocument.PageInfo
+                            .Builder(bmp.width, bmp.height, idx + 1).create()
                         val page = doc.startPage(info)
                         page.canvas.drawBitmap(bmp, 0f, 0f, null)
                         doc.finishPage(page)
@@ -321,7 +402,11 @@ object DownloadManager {
                     doc.close()
                 }
                 exportToDownloads(appCtx, outFile)
-                saveMeta(appCtx, outFile, album.id, album.name)
+                saveMeta(appCtx, outFile, task.albumId, task.title,
+                    source = task.source, cover = task.cover, pages = fetchers.size,
+                    category = task.category.ifEmpty {
+                        if (task.source == "wnacg") "紳士漫畫" else ""
+                    })
                 stage.deleteRecursively()
                 withContext(Dispatchers.Main) { task.state = State.DONE }
             } catch (e: Exception) {
