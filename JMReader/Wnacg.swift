@@ -336,6 +336,13 @@ final class WnacgImageLoader {
         cache.setObject(image, forKey: url as NSURL)
         return image
     }
+
+    /// Page image as JPEG data for the download pipeline (source pages
+    /// are webp; the PDF writer wants a decodable still per page).
+    func loadJPEGData(_ url: URL) async -> Data? {
+        guard let image = await load(url) else { return nil }
+        return image.jpegData(compressionQuality: 0.97)
+    }
 }
 
 struct WnacgImage: View {
@@ -721,6 +728,7 @@ struct WnacgCell: View {
 struct WnacgDetailView: View {
     let comic: WnacgComic
     @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject var downloads: DownloadManager
     @State private var favourited = false
     @State private var lastPage: Int?
     @State private var showReader = false
@@ -768,6 +776,7 @@ struct WnacgDetailView: View {
                                 .cornerRadius(12)
                         }
                     }
+                    downloadButton
                     if let info { detailMeta(info) }
                 }
                 .padding(.horizontal, 16).padding(.vertical, 14)
@@ -800,6 +809,30 @@ struct WnacgDetailView: View {
             if info == nil {
                 info = try? await WnacgClient.shared.detail(aid: comic.aid)
             }
+        }
+    }
+
+    /// Same states and styling as the JM detail page download button.
+    @ViewBuilder
+    private var downloadButton: some View {
+        let key = DownloadManager.wnacgKey(aid: comic.aid)
+        if downloads.store.record(for: key) != nil {
+            Label("已下载，可在「文件」App 里打开", systemImage: "checkmark.circle.fill")
+                .font(.subheadline).foregroundColor(.green)
+        } else if let job = downloads.job(for: key) {
+            DownloadProgressStrip(job: job)
+        } else {
+            Button {
+                downloads.enqueueWnacg(aid: comic.aid, title: comic.title,
+                                       cover: comic.cover,
+                                       category: info?.categoryName ?? "")
+            } label: {
+                Label("下载全本", systemImage: "arrow.down.circle")
+                    .font(.headline).foregroundColor(accentPink)
+                    .frame(maxWidth: .infinity).padding(.vertical, 12)
+                    .background(Color(.secondarySystemBackground)).cornerRadius(12)
+            }
+            .buttonStyle(.plain)
         }
     }
 

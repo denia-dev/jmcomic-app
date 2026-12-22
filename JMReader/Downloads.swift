@@ -59,8 +59,28 @@ struct DownloadedRecord: Codable, Identifiable {
     var bytes: Int64
     var fileName: String
     var date: Double
+    /// Download source: nil/"jm" = JM, "wnacg" = 紳士漫畫. Optional so
+    /// records written by older builds decode untouched. Wnacg records
+    /// also carry a "wnacg-" prefixed albumId, so the two sources can
+    /// never collide on id even if the numeric ids match.
+    var source: String?
+    /// Cover URL for sources whose cover is not derivable from albumId.
+    var cover: String?
     var id: String { albumId }
+    var isWnacg: Bool { source == "wnacg" }
     var fileURL: URL { DownloadedStore.documents.appendingPathComponent(fileName) }
+}
+
+/// Cover thumbnail for a downloaded record, source-aware.
+struct DownloadedCover: View {
+    let record: DownloadedRecord
+    var body: some View {
+        if record.isWnacg {
+            WnacgCover(url: record.cover.flatMap(URL.init(string:)), cornerRadius: 0)
+        } else {
+            RemoteImage(path: ImagePipe.coverPath(albumId: record.albumId))
+        }
+    }
 }
 
 final class DownloadedStore: ObservableObject {
@@ -143,6 +163,11 @@ final class DownloadJob: ObservableObject, Identifiable {
     let id = UUID()
     let albumId: String
     let title: String
+    /// "jm" or "wnacg"; albumId is already source-prefixed for wnacg.
+    let source: String
+    /// Raw source id (wnacg aid) when it differs from albumId.
+    let sourceId: String
+    let cover: String
     var category: String = ""
     enum State { case queued, working, done, failed, cancelled }
     @Published var state: State = .queued
@@ -152,9 +177,13 @@ final class DownloadJob: ObservableObject, Identifiable {
     @Published var speedBps: Double = 0
     @Published var phase: String = "排队中"
 
-    init(albumId: String, title: String) {
+    init(albumId: String, title: String, source: String = "jm",
+         sourceId: String? = nil, cover: String = "") {
         self.albumId = albumId
         self.title = title
+        self.source = source
+        self.sourceId = sourceId ?? albumId
+        self.cover = cover
     }
 
     var fraction: Double { totalPages > 0 ? Double(donePages) / Double(totalPages) : 0 }
@@ -186,6 +215,30 @@ final class DownloadManager: ObservableObject {
         j.category = category
         jobs.append(j)
         pump()
+    }
+
+    /// 紳士漫畫 download. The job/record id is prefixed so a wnacg aid
+    /// can never collide with a JM album id in the downloads library.
+    static func wnacgKey(aid: String) -> String { "wnacg-\(aid)" }
+
+    func enqueueWnacg(aid: String, title: String, cover: String, category: String = "") {
+        let key = Self.wnacgKey(aid: aid)
+        if job(for: key) != nil { return }
+        jobs.removeAll { $0.albumId == key && $0.state != .done }
+        let j = DownloadJob(albumId: key, title: title, source: "wnacg",
+                            sourceId: aid, cover: cover)
+        j.category = category.isEmpty ? "紳士漫畫" : category
+        jobs.append(j)
+        pump()
+    }
+
+    func retry(_ job: DownloadJob) {
+        if job.source == "wnacg" {
+            enqueueWnacg(aid: job.sourceId, title: job.title,
+                         cover: job.cover, category: job.category)
+        } else {
+            enqueue(albumId: job.albumId, title: job.title, category: job.category)
+        }
     }
 
     func cancel(_ job: DownloadJob) {
@@ -220,24 +273,47 @@ final class DownloadManager: ObservableObject {
         return String(cleaned.prefix(60)).isEmpty ? "comic" : String(cleaned.prefix(60))
     }
 
+    /// One page to fetch, source-agnostic: JM pages de-scramble through
+    /// ImagePipe, wnacg pages load by signed URL. Both yield JPEG data.
+    private struct PageFetch {
+        let load: () async -> Data?
+    }
+
     private func run(_ job: DownloadJob) async {
         let fm = FileManager.default
         let tmp = fm.temporaryDirectory.appendingPathComponent("jm-dl-\(job.albumId)-\(job.id.uuidString)")
         job.state = .working
         job.phase = "获取章节列表…"
         do {
-            let album = try await JMClient.shared.album(id: job.albumId)
-            if job.category.isEmpty { job.category = album.categoryTitle }
-            let chapters: [ChapterRef] = album.chapters.isEmpty
-                ? [ChapterRef(id: album.id, name: album.name, sort: 1)]
-                : album.chapters
-            var plan: [(chapter: ChapterRef, images: [String])] = []
-            for ch in chapters {
-                if Task.isCancelled { throw CancellationError() }
-                let cd = try await JMClient.shared.chapter(id: ch.id)
-                plan.append((ch, cd.images))
+            // Build a source-agnostic plan: sections of page fetches.
+            var plan: [(name: String, pages: [PageFetch])] = []
+            if job.source == "wnacg" {
+                let urls = try await WnacgClient.shared.pageURLs(aid: job.sourceId)
+                plan = [(job.title, urls.map { url in
+                    PageFetch { await WnacgImageLoader.shared.loadJPEGData(url) }
+                })]
+            } else {
+                let album = try await JMClient.shared.album(id: job.albumId)
+                if job.category.isEmpty { job.category = album.categoryTitle }
+                let chapters: [ChapterRef] = album.chapters.isEmpty
+                    ? [ChapterRef(id: album.id, name: album.name, sort: 1)]
+                    : album.chapters
+                for ch in chapters {
+                    if Task.isCancelled { throw CancellationError() }
+                    let cd = try await JMClient.shared.chapter(id: ch.id)
+                    let chapId = ch.id
+                    plan.append((ch.name, cd.images.map { file in
+                        PageFetch {
+                            let stem = (file as NSString).deletingPathExtension
+                            let num = ImagePipe.splitNum(chapterId: chapId, stem: stem)
+                            return await ImagePipe.shared.loadJPEG(
+                                path: ImagePipe.pagePath(chapterId: chapId, file: file),
+                                scrambleNum: num)
+                        }
+                    }))
+                }
             }
-            job.totalPages = plan.reduce(0) { $0 + $1.images.count }
+            job.totalPages = plan.reduce(0) { $0 + $1.pages.count }
             guard job.totalPages > 0 else {
                 job.state = .failed
                 job.phase = "没有可下载的页面"
@@ -248,30 +324,36 @@ final class DownloadManager: ObservableObject {
             defer { try? fm.removeItem(at: tmp) }
 
             var entries: [(name: String, file: URL)] = []
+            var missing: [String] = []
             var samples: [(Date, Int64)] = [(Date(), 0)]
             let multi = plan.count > 1
 
             for (ci, item) in plan.enumerated() {
-                job.phase = multi ? "下载 \(item.chapter.name)（\(ci + 1)/\(plan.count)）" : "下载中…"
-                let files = item.images
+                job.phase = multi ? "下载 \(item.name)（\(ci + 1)/\(plan.count)）" : "下载中…"
+                let pages = item.pages
                 var idx = 0
-                while idx < files.count {
+                while idx < pages.count {
                     if Task.isCancelled { throw CancellationError() }
-                    let batch = Array(files[idx..<min(idx + 3, files.count)])
+                    let batch = Array(pages[idx..<min(idx + 3, pages.count)])
                     let base = idx
-                    let chapId = item.chapter.id
                     let results: [(Int, URL?)] = await withTaskGroup(of: (Int, URL?).self) { group in
-                        for (off, file) in batch.enumerated() {
+                        for (off, page) in batch.enumerated() {
                             let pageIndex = base + off
                             group.addTask {
-                                let stem = (file as NSString).deletingPathExtension
-                                let num = ImagePipe.splitNum(chapterId: chapId, stem: stem)
-                                guard let data = await ImagePipe.shared.loadJPEG(
-                                    path: ImagePipe.pagePath(chapterId: chapId, file: file),
-                                    scrambleNum: num) else { return (pageIndex, nil) }
-                                let dest = tmp.appendingPathComponent("\(ci)-\(pageIndex).jpg")
-                                do { try data.write(to: dest); return (pageIndex, dest) }
-                                catch { return (pageIndex, nil) }
+                                // Retry transient failures instead of
+                                // silently dropping the page from the PDF.
+                                for attempt in 0..<3 {
+                                    if Task.isCancelled { return (pageIndex, nil) }
+                                    if let data = await page.load() {
+                                        let dest = tmp.appendingPathComponent("\(ci)-\(pageIndex).jpg")
+                                        do { try data.write(to: dest); return (pageIndex, dest) }
+                                        catch { return (pageIndex, nil) }
+                                    }
+                                    if attempt < 2 {
+                                        try? await Task.sleep(nanoseconds: UInt64(attempt + 1) * 800_000_000)
+                                    }
+                                }
+                                return (pageIndex, nil)
                             }
                         }
                         var collected: [(Int, URL?)] = []
@@ -284,9 +366,12 @@ final class DownloadManager: ObservableObject {
                             let size = (try? fm.attributesOfItem(atPath: fileURL.path)[.size] as? Int64) ?? 0
                             job.bytes += size
                             let name = multi
-                                ? String(format: "%03d-%@/%05d.jpg", ci + 1, Self.sanitize(item.chapter.name), pageIndex + 1)
+                                ? String(format: "%03d-%@/%05d.jpg", ci + 1, Self.sanitize(item.name), pageIndex + 1)
                                 : String(format: "%05d.jpg", pageIndex + 1)
                             entries.append((name, fileURL))
+                        } else if !Task.isCancelled {
+                            missing.append(multi ? "\(item.name) 第\(pageIndex + 1)页"
+                                                 : "第\(pageIndex + 1)页")
                         }
                         let now = Date()
                         samples.append((now, job.bytes))
@@ -301,6 +386,16 @@ final class DownloadManager: ObservableObject {
             }
 
             if Task.isCancelled { throw CancellationError() }
+            // Never ship a partial PDF as "完成": report exactly what is
+            // missing so the user can retry instead of finding holes later.
+            guard missing.isEmpty else {
+                job.state = .failed
+                job.speedBps = 0
+                let shown = missing.prefix(6).joined(separator: "、")
+                let suffix = missing.count > 6 ? " 等" : ""
+                job.phase = "下载失败：缺 \(missing.count) 页（\(shown)\(suffix)），检查网络后重试"
+                return
+            }
             job.phase = "打包中…"
             job.speedBps = 0
             let fileName = "\(job.albumId) - \(Self.sanitize(job.title)).pdf"
@@ -311,7 +406,9 @@ final class DownloadManager: ObservableObject {
             store.add(DownloadedRecord(albumId: job.albumId, title: job.title,
                                         chapters: plan.count, pages: entries.count,
                                         bytes: totalBytes, fileName: fileName,
-                                        date: Date().timeIntervalSince1970))
+                                        date: Date().timeIntervalSince1970,
+                                        source: job.source,
+                                        cover: job.cover.isEmpty ? nil : job.cover))
             store.setCategory(job.category, for: job.albumId)
             job.state = .done
             job.phase = "完成"
@@ -362,11 +459,13 @@ struct DownloadsView: View {
                     } else {
                         ForEach(downloads.store.records) { rec in
                             HStack(spacing: 12) {
-                                RemoteImage(path: ImagePipe.coverPath(albumId: rec.albumId))
+                                DownloadedCover(record: rec)
                                     .frame(width: 40, height: 54).clipped().cornerRadius(6)
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text(rec.title).font(.subheadline).fontWeight(.semibold).lineLimit(2)
-                                    Text("\(rec.chapters) 话 · \(rec.pages) 页 · \(fmtSize(rec.bytes))")
+                                    Text(rec.isWnacg
+                                         ? "紳士漫畫 · \(rec.pages) 页 · \(fmtSize(rec.bytes))"
+                                         : "\(rec.chapters) 话 · \(rec.pages) 页 · \(fmtSize(rec.bytes))")
                                         .font(.caption).foregroundColor(.secondary)
                                 }
                                 Spacer()
@@ -431,7 +530,7 @@ private struct JobRow: View {
                 case .done:
                     Image(systemName: "checkmark.circle.fill").foregroundColor(.green)
                 case .failed:
-                    Button("重试") { downloads.enqueue(albumId: job.albumId, title: job.title) }.font(.caption)
+                    Button("重试") { downloads.retry(job) }.font(.caption)
                 case .cancelled:
                     Text("已取消").font(.caption).foregroundColor(.secondary)
                 }

@@ -578,7 +578,7 @@ struct BookshelfView: View {
     private func cover(_ item: ShelfItem) -> some View {
         switch item {
         case .download(let r):
-            RemoteImage(path: ImagePipe.coverPath(albumId: r.albumId))
+            DownloadedCover(record: r)
         case .local(let b):
             if let rel = b.coverRel {
                 LocalThumbView(url: shelf.fileURL(b, rel))
@@ -598,11 +598,12 @@ private struct DownloadCell: View {
     let record: DownloadedRecord
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            RemoteImage(path: ImagePipe.coverPath(albumId: record.albumId))
+            DownloadedCover(record: record)
                 .aspectRatio(3 / 4, contentMode: .fit)
                 .clipShape(RoundedRectangle(cornerRadius: 8))
             Text(record.title).font(.caption).fontWeight(.medium).lineLimit(2)
-            Text(record.chapters > 1 ? "下载 · \(record.chapters) 章" : "下载 · \(record.pages) 页")
+            Text(record.isWnacg ? "紳士下载 · \(record.pages) 页"
+                 : record.chapters > 1 ? "下载 · \(record.chapters) 章" : "下载 · \(record.pages) 页")
                 .font(.caption2).foregroundColor(.secondary).lineLimit(1)
         }
     }
