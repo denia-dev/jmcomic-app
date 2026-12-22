@@ -36,6 +36,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
 import coil.compose.AsyncImage
 import kotlinx.coroutines.CoroutineScope
@@ -86,7 +87,10 @@ fun IosCard(modifier: Modifier = Modifier, radius: androidx.compose.ui.unit.Dp =
 sealed interface Dest
 data class DetailDest(val id: String) : Dest
 data class CommentsDest(val id: String, val title: String) : Dest
-data class ReaderDest(val chapterId: String, val albumTitle: String, val albumId: String = "") : Dest
+/** [startPage] is 1-based; the 最近阅读 rail passes the recorded page
+ *  so tapping resumes mid-chapter (iOS ReaderRoute.startPage). */
+data class ReaderDest(val chapterId: String, val albumTitle: String, val albumId: String = "",
+                      val startPage: Int = 1) : Dest
 data class AuthorDest(val name: String) : Dest
 data class CategoryDest(val slug: String, val name: String) : Dest
 data class LocalComicDest(val bookId: String) : Dest
@@ -128,6 +132,18 @@ fun CoverImage(id: String, modifier: Modifier = Modifier) {
             .aspectRatio(3f / 4f)
             .clip(RoundedCornerShape(10.dp))
     )
+}
+
+/** Pink 「紳士」 capsule badge overlaid on 紳士 covers (iOS build 109
+ *  recent-reads / downloads semantics). Caller aligns it in a Box. */
+@Composable
+fun WnacgBadge(modifier: Modifier = Modifier) {
+    androidx.compose.material3.Surface(
+        shape = RoundedCornerShape(50), color = Pink, modifier = modifier) {
+        Text("紳士", fontSize = 9.sp, color = Color.White,
+            fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
+            modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp))
+    }
 }
 
 @Composable
@@ -312,6 +328,13 @@ object DownloadManager {
                 suspend { WnacgClient.fetchPageBitmap(url) }
             }
         }
+    }
+
+    /** Drop finished (done/failed) job rows, iOS clearFinished. Running
+     *  jobs stay; downloaded files and staged pages are untouched, so a
+     *  cleared failure can still resume by re-enqueueing. */
+    fun clearFinished() {
+        tasks.removeAll { it.state != State.RUNNING }
     }
 
     /** Source-aware retry for the downloads page. */

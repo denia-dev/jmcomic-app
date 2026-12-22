@@ -93,6 +93,22 @@ private sealed interface ShelfItem {
     data class Local(val book: LocalBook) : ShelfItem
 }
 
+/** 最近阅读 merges both sources for display only (iOS build 109): JM
+ *  online history (ReadHistory) and 紳士 history (WnacgStore), most
+ *  recent first, top 10. Storage stays separate per source. */
+private sealed interface RecentRead {
+    val key: String
+    val time: Long
+    data class Jm(val entry: ReadHistory.Entry) : RecentRead {
+        override val key get() = "jm-" + entry.albumId
+        override val time get() = entry.ts
+    }
+    data class Wnacg(val entry: WnacgHistoryEntry) : RecentRead {
+        override val key get() = "wnacg-" + entry.aid
+        override val time get() = entry.time
+    }
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun BookshelfScreen(router: Router) {
@@ -173,7 +189,15 @@ fun BookshelfScreen(router: Router) {
         }
         filtered.forEach { gridItems.add(ShelfItem.Local(it)) }
     }
-    val railEntries = ReadHistory.entries.take(10)
+    // Read the 紳士 store revision so the rail refreshes after a 紳士
+    // reader records a new page (JM side is Compose state already).
+    val wnacgRev = WnacgStore.revision
+    val railEntries = remember(ReadHistory.entries, wnacgRev) {
+        (ReadHistory.entries.map { RecentRead.Jm(it) } +
+            WnacgStore.history().map { RecentRead.Wnacg(it) })
+            .sortedByDescending { it.time }
+            .take(10)
+    }
     val showRail = segment == 0 && railEntries.isNotEmpty()
 
     Column(Modifier.fillMaxSize()) {
@@ -265,9 +289,25 @@ fun BookshelfScreen(router: Router) {
                             Text("最近阅读", fontSize = 15.sp, fontWeight = FontWeight.Bold,
                                 modifier = Modifier.padding(bottom = 8.dp))
                             LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                items(railEntries, key = { it.albumId }) { entry ->
-                                    CoverImage(entry.albumId, Modifier.width(96.dp)
-                                        .clickable { router.push(ReaderDest(entry.chapterId, entry.title, entry.albumId)) })
+                                items(railEntries, key = { it.key }) { read ->
+                                    when (read) {
+                                        is RecentRead.Jm -> CoverImage(
+                                            read.entry.albumId, Modifier.width(96.dp)
+                                                .clickable {
+                                                    router.push(ReaderDest(
+                                                        read.entry.chapterId, read.entry.title,
+                                                        read.entry.albumId, read.entry.page))
+                                                })
+                                        is RecentRead.Wnacg -> Box(
+                                            Modifier.width(96.dp).clickable {
+                                                router.push(WnacgReaderDest(
+                                                    read.entry.comic, read.entry.page))
+                                            }) {
+                                            WnacgCover(read.entry.cover, Modifier.fillMaxWidth())
+                                            WnacgBadge(Modifier.align(Alignment.TopStart)
+                                                .padding(5.dp))
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -438,6 +478,7 @@ private fun DownloadCell(file: File, context: android.content.Context, onOpen: (
             } else {
                 PlaceholderCover("PDF")
             }
+            if (isWnacg) WnacgBadge(Modifier.align(Alignment.TopStart).padding(5.dp))
             if (selecting) SelectBadge(selected, Modifier.align(Alignment.TopEnd).padding(4.dp))
         }
         Spacer(Modifier.height(5.dp))

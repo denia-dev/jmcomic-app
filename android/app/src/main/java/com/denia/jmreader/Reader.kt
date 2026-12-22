@@ -106,7 +106,11 @@ fun ReaderScreen(dest: ReaderDest, router: Router) {
     val scope = rememberCoroutineScope()
     var mode by remember { mutableStateOf(Settings.readerMode) }
     var rtl by remember { mutableStateOf(Settings.readerRtl) }
-    var pageIdx by remember(chapterId) { mutableIntStateOf(0) }
+    // Resume page (最近阅读 rail); chapter stepping builds a fresh dest
+    // with startPage = 1, so this only bites on first open.
+    var pageIdx by remember(chapterId) {
+        mutableIntStateOf((cur.startPage - 1).coerceAtLeast(0))
+    }
 
     // Immersive chrome: bars float over the content; hidden = system bars
     // hidden too. Back restores the bars before it pops (fork's pattern).
@@ -216,6 +220,15 @@ fun ReaderScreen(dest: ReaderDest, router: Router) {
                 chapter = ch
             } catch (e: Exception) { error = e.message; return@LaunchedEffect }
         }
+        // Scroll-mode resume: land on the recorded page once the chapter
+        // (and thus its page count) is known.
+        val resumeIdx = cur.startPage - 1
+        if (resumeIdx > 0) {
+            val count = ch.optJSONArray("images")?.length() ?: 0
+            if (count > 0) runCatching {
+                listState.scrollToItem(resumeIdx.coerceIn(0, count - 1))
+            }
+        }
         ReadingStats.recordChapter(
             albumId = cur.albumId.ifEmpty { chapterId },
             chapterId = chapterId)
@@ -272,6 +285,9 @@ fun ReaderScreen(dest: ReaderDest, router: Router) {
             // (both modes funnel through pageNow), never the whole
             // chapter at open.
             LaunchedEffect(pageNow, chapterId) {
+                // files empty = chapter still loading; recording page 1
+                // here would clobber the resume position before the jump.
+                if (files.isEmpty()) return@LaunchedEffect
                 ReadingStats.recordPage(chapterId, pageNow - 1, files.size)
                 ReadHistory.record(cur.albumId, cur.albumTitle, chapterId, pageNow)
             }

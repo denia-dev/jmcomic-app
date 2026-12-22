@@ -1,37 +1,99 @@
 package com.denia.jmreader
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import android.graphics.Bitmap
 import android.graphics.Color as AndroidColor
 import android.graphics.pdf.PdfRenderer
 import android.os.ParcelFileDescriptor
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
+import kotlin.math.roundToInt
 
-/** Built-in viewer for downloaded PDFs (system PdfRenderer), vertical scroll. */
+private fun Context.pdfFindActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.pdfFindActivity()
+    else -> null
+}
+
+/** Display title for a downloaded PDF: downloads are stored as
+ *  "<albumId>_<title>.pdf" (紳士 ids carry the wnacg- prefix), so strip
+ *  that id prefix; imported/external files keep their own name. */
+private fun pdfDisplayTitle(file: File): String {
+    val base = file.nameWithoutExtension
+    val prefix = base.substringBefore('_', "")
+    val idLike = prefix.isNotEmpty() &&
+        (prefix.all { it.isDigit() } || prefix.startsWith("wnacg-"))
+    return if (idLike) base.substringAfter('_') else base
+}
+
+/** Built-in viewer for downloaded PDFs (system PdfRenderer), vertical
+ *  continuous scroll. Chrome mirrors the online reader and iOS
+ *  LocalPdfView (build 109): full-bleed black surface, tap toggles the
+ *  floating top bar (back / title / page count) and the bottom page
+ *  slider; hidden chrome also hides the system bars, and back first
+ *  restores the chrome before it pops. */
 @Composable
 fun PdfViewerScreen(file: File, onBack: () -> Unit) {
     val fd = remember(file) {
@@ -39,25 +101,145 @@ fun PdfViewerScreen(file: File, onBack: () -> Unit) {
     }
     val renderer = remember(fd) { fd?.let { runCatching { PdfRenderer(it) }.getOrNull() } }
     val mutex = remember(renderer) { Mutex() }
+    val pageCount = renderer?.pageCount ?: 0
+    val listState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
+    var chromeVisible by remember(file) { mutableStateOf(true) }
+    var sliderValue by remember(file) { mutableFloatStateOf(0f) }
+    var sliderDragging by remember(file) { mutableStateOf(false) }
+    val currentPage by remember(pageCount) {
+        derivedStateOf { listState.firstVisibleItemIndex.coerceIn(0, maxOf(0, pageCount - 1)) }
+    }
+
+    // Keep the slider glued to the reading position except while the
+    // user is dragging it (iOS: onChange syncs unless sliderEditing).
+    LaunchedEffect(currentPage, sliderDragging) {
+        if (!sliderDragging) sliderValue = currentPage.toFloat()
+    }
+
+    val view = LocalView.current
+    val context = LocalContext.current
+    LaunchedEffect(chromeVisible) {
+        val window = context.pdfFindActivity()?.window ?: return@LaunchedEffect
+        val controller = WindowInsetsControllerCompat(window, view)
+        controller.systemBarsBehavior =
+            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        if (chromeVisible) controller.show(WindowInsetsCompat.Type.systemBars())
+        else controller.hide(WindowInsetsCompat.Type.systemBars())
+    }
     DisposableEffect(renderer, fd) {
         onDispose {
             runCatching { renderer?.close() }
             runCatching { fd?.close() }
+            context.pdfFindActivity()?.window?.let {
+                WindowInsetsControllerCompat(it, view)
+                    .show(WindowInsetsCompat.Type.systemBars())
+            }
         }
     }
-    Column(Modifier.fillMaxSize()) {
-        TopBar(title = file.name) { onBack() }
+    BackHandler(enabled = !chromeVisible) { chromeVisible = true }
+
+    Box(Modifier.fillMaxSize().background(Color.Black)) {
         if (renderer == null) {
-            Box(Modifier.fillMaxSize()) { Text("无法打开这个文件") }
-        } else {
-            val density = LocalDensity.current
-            BoxWithConstraints(Modifier.fillMaxSize().background(Color.Black)) {
-                val targetW = with(density) { maxWidth.toPx() }.toInt().coerceAtLeast(1)
-                LazyColumn(Modifier.fillMaxSize()) {
-                    items(renderer.pageCount) { idx ->
-                        PdfPage(renderer, idx, mutex, targetW)
+            Column(Modifier.fillMaxSize()) {
+                TopBar(title = pdfDisplayTitle(file)) { onBack() }
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Text("无法打开这个文件", color = Color.White)
+                }
+            }
+            return@Box
+        }
+        val density = LocalDensity.current
+        BoxWithConstraints(Modifier.fillMaxSize()) {
+            val targetW = with(density) { maxWidth.toPx() }.toInt().coerceAtLeast(1)
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.fillMaxSize().pointerInput(file) {
+                    detectTapGestures {
+                        // A tap landing while still scrolling/flinging
+                        // doesn't toggle (same anti-mistouch rule as the
+                        // online reader).
+                        if (!listState.isScrollInProgress) {
+                            chromeVisible = !chromeVisible
+                        }
                     }
                 }
+            ) {
+                items(pageCount) { idx ->
+                    PdfPage(renderer, idx, mutex, targetW)
+                }
+            }
+        }
+
+        // Top chrome (overlay): back / title / page count.
+        AnimatedVisibility(
+            visible = chromeVisible,
+            enter = fadeIn() + slideInVertically { -it },
+            exit = fadeOut() + slideOutVertically { -it },
+            modifier = Modifier.align(Alignment.TopCenter)
+        ) {
+            Row(
+                Modifier.fillMaxWidth().background(
+                    Brush.verticalGradient(
+                        listOf(Color.Black.copy(alpha = 0.75f), Color.Transparent))
+                ).windowInsetsPadding(WindowInsets.statusBars)
+                    .padding(horizontal = 6.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TextButton(onClick = onBack) {
+                    Text("‹ 返回", color = Pink, fontSize = 15.sp)
+                }
+                Text(
+                    pdfDisplayTitle(file), fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold, color = Color.White,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                if (pageCount > 0) {
+                    Text(
+                        "${currentPage + 1} / $pageCount", fontSize = 12.sp,
+                        color = Color.White.copy(alpha = 0.8f),
+                        modifier = Modifier.padding(end = 10.dp)
+                    )
+                }
+            }
+        }
+
+        // Bottom chrome (overlay): page count + jump slider. The jump
+        // lands on release, like iOS (slider editing end -> go to page).
+        if (pageCount > 1) AnimatedVisibility(
+            visible = chromeVisible,
+            enter = fadeIn() + slideInVertically { it },
+            exit = fadeOut() + slideOutVertically { it },
+            modifier = Modifier.align(Alignment.BottomCenter)
+        ) {
+            Row(
+                Modifier.fillMaxWidth().background(
+                    Brush.verticalGradient(
+                        listOf(Color.Transparent, Color.Black.copy(alpha = 0.75f)))
+                ).windowInsetsPadding(WindowInsets.navigationBars)
+                    .padding(horizontal = 16.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    "${sliderValue.roundToInt() + 1} / $pageCount",
+                    fontSize = 13.sp, color = Pink
+                )
+                Spacer(Modifier.width(12.dp))
+                Slider(
+                    value = sliderValue,
+                    onValueChange = { sliderDragging = true; sliderValue = it },
+                    onValueChangeFinished = {
+                        sliderDragging = false
+                        val target = sliderValue.roundToInt()
+                            .coerceIn(0, pageCount - 1)
+                        scope.launch { listState.scrollToItem(target) }
+                    },
+                    valueRange = 0f..(pageCount - 1).toFloat(),
+                    colors = SliderDefaults.colors(
+                        thumbColor = Pink, activeTrackColor = Pink),
+                    modifier = Modifier.weight(1f)
+                )
             }
         }
     }
