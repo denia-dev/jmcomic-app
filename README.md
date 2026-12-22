@@ -1,6 +1,5 @@
 # JM Reader
 
-**简体中文** | [English](README.en.md)
 
 简洁、无广告的 JMComic 第三方阅读客户端，iOS 与 Android 双端原生，另有网页版。
 
