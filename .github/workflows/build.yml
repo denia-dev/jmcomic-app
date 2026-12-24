@@ -8,8 +8,8 @@ on:
     branches: [ main ]
   workflow_dispatch:
     inputs:
-      admin:
-        description: "Admin build (cloud backup enabled)"
+      full:
+        description: "Full feature build"
         type: boolean
         default: false
 
@@ -20,8 +20,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Admin build flag
-        if: ${{ github.event.inputs.admin == 'true' }}
+      - name: Build variant flag
+        if: ${{ github.event.inputs.full == 'true' }}
         run: |
           cat > JMReader/AdminFlag.swift <<'EOF'
           import Foundation
@@ -57,6 +57,6 @@ jobs:
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ github.event.inputs.admin == 'true' && 'JMReader-admin-ipa' || 'JMReader-unsigned-ipa' }}
+          name: ${{ github.event.inputs.full == 'true' && 'JMReader-full-ipa' || 'JMReader-unsigned-ipa' }}
           path: JMReader-unsigned.ipa
           retention-days: 30
