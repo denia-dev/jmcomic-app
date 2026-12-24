@@ -18,28 +18,19 @@ final class ImagePipe {
     private let memCache = NSCache<NSString, UIImage>()
     private let session: URLSession
     private let diskDir: URL
-    /// Image hosts in try-order; the last one that served moves to the front
-    /// so a slow first host doesn't tax every cover and page.
-    private var hostOrder = ImagePipe.imageHosts
+    private let inFlightLock = NSLock()
+    private var inFlight: [String: Task<UIImage?, Never>] = [:]
 
     private init() {
         let cfg = URLSessionConfiguration.default
-        cfg.timeoutIntervalForRequest = 30
+        cfg.timeoutIntervalForRequest = 8
+        cfg.timeoutIntervalForResource = 12
         session = URLSession(configuration: cfg)
         let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
         diskDir = base.appendingPathComponent("JMImages", isDirectory: true)
         try? FileManager.default.createDirectory(at: diskDir, withIntermediateDirectories: true)
         memCache.countLimit = 160
         memCache.totalCostLimit = 96 * 1024 * 1024
-    }
-
-    /// Manual pin first, then last-good order, then any pool hosts not tried yet.
-    private func tryOrder() -> [String] {
-        var order: [String] = []
-        if let manual = LineStore.shared.manualIMGHost { order.append(manual) }
-        for h in hostOrder where !order.contains(h) { order.append(h) }
-        for h in LineStore.shared.imgHosts() where !order.contains(h) { order.append(h) }
-        return order
     }
 
     /// Disk usage of the image cache (Caches/JMImages), for the storage page.
@@ -69,49 +60,140 @@ final class ImagePipe {
     }
 
     /// Load an image by path (e.g. /media/albums/123_3x4.jpg).
-    /// If `scrambleNum` > 0 the downloaded page is de-scrambled before caching/returning.
-    /// All heavy work (disk IO, decode, de-scramble) runs off the main thread;
-    /// `targetWidth` > 0 decodes a downsampled thumbnail (covers / small thumbs).
+    /// Deduplicates concurrent loads for the same key and runs IO/decode/descramble off main.
     func load(path: String, scrambleNum: Int = 0, targetWidth: CGFloat = 0) async -> UIImage? {
-        let memKey = "\(path)#\(scrambleNum)#\(Int(targetWidth))" as NSString
+        let key = "\(path)#\(scrambleNum)#\(Int(targetWidth))"
+        let memKey = key as NSString
         if let hit = memCache.object(forKey: memKey) { return hit }
-        let result = await Task.detached(priority: .userInitiated) { [self] in
-            await loadOffMain(path: path, scrambleNum: scrambleNum, targetWidth: targetWidth)
-        }.value
-        if let result {
-            let cost = Int(result.size.width * result.scale) * Int(result.size.height * result.scale) * 4
-            memCache.setObject(result, forKey: memKey, cost: cost)
+
+        let task: Task<UIImage?, Never>
+        inFlightLock.lock()
+        if let hit = memCache.object(forKey: memKey) {
+            inFlightLock.unlock()
+            return hit
         }
-        return result
+        if let existing = inFlight[key] {
+            task = existing
+        } else {
+            let created = Task.detached(priority: .userInitiated) { [self] () -> UIImage? in
+                let result = await loadOffMain(path: path, scrambleNum: scrambleNum, targetWidth: targetWidth)
+                if let result {
+                    let cost = Int(result.size.width * result.scale) * Int(result.size.height * result.scale) * 4
+                    memCache.setObject(result, forKey: memKey, cost: cost)
+                }
+                inFlightLock.lock()
+                inFlight.removeValue(forKey: key)
+                inFlightLock.unlock()
+                return result
+            }
+            inFlight[key] = created
+            task = created
+        }
+        inFlightLock.unlock()
+        return await task.value
+    }
+
+    private enum FetchEvent {
+        case success(host: String, data: Data, img: UIImage)
+        case failure(host: String, shouldCooldown: Bool)
+        case hedgeTick
     }
 
     private func loadOffMain(path: String, scrambleNum: Int, targetWidth: CGFloat) async -> UIImage? {
-        var raw: UIImage?
         let fileKey = JMCrypto.md5Hex(path)
         let fileURL = diskDir.appendingPathComponent(fileKey)
+        let raw: UIImage?
         if let data = try? Data(contentsOf: fileURL), let img = Self.decode(data, targetWidth: targetWidth) {
             raw = img
+        } else if let (host, data, img) = await fetchWithRace(path: path, targetWidth: targetWidth) {
+            try? data.write(to: fileURL, options: .atomic)
+            LineStore.shared.promoteImgHost(host)
+            raw = img
         } else {
-            for host in tryOrder() {
-                guard let url = URL(string: "https://\(host)\(path)") else { continue }
-                var req = URLRequest(url: url)
-                req.timeoutInterval = 15
-                req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
-                if let (data, resp) = try? await session.data(for: req),
-                   (resp as? HTTPURLResponse)?.statusCode == 200,
-                   let img = Self.decode(data, targetWidth: targetWidth) {
-                    try? data.write(to: fileURL)
-                    if host != hostOrder[0] {
-                        hostOrder.removeAll { $0 == host }
-                        hostOrder.insert(host, at: 0)
-                    }
-                    raw = img
-                    break
-                }
-            }
+            raw = nil
         }
         guard let downloaded = raw else { return nil }
-        return scrambleNum > 0 ? Self.descramble(downloaded, num: scrambleNum) : downloaded
+        if scrambleNum > 0 { return Self.descramble(downloaded, num: scrambleNum) }
+        return downloaded.byPreparingForDisplay() ?? downloaded
+    }
+
+    private func fetchWithRace(path: String, targetWidth: CGFloat) async -> (String, Data, UIImage)? {
+        let hosts = LineStore.shared.orderedImgHosts()
+        guard let primary = hosts.first else { return nil }
+        if hosts.count == 1 {
+            if case let .success(h, data, img) = await fetchOne(host: primary, path: path, targetWidth: targetWidth) {
+                return (h, data, img)
+            }
+            return nil
+        }
+
+        return await withTaskGroup(of: FetchEvent.self) { group in
+            var queue = Array(hosts.dropFirst())
+            var waveLaunched = false
+            var currentWaveRemaining = 0
+
+            func launchNextWave() {
+                guard !queue.isEmpty else { return }
+                waveLaunched = true
+                let batch = Array(queue.prefix(3))
+                queue.removeFirst(batch.count)
+                currentWaveRemaining += batch.count
+                for h in batch {
+                    group.addTask { await self.fetchOne(host: h, path: path, targetWidth: targetWidth) }
+                }
+            }
+
+            group.addTask { await self.fetchOne(host: primary, path: path, targetWidth: targetWidth) }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                return .hedgeTick
+            }
+
+            for await event in group {
+                switch event {
+                case let .success(host, data, img):
+                    group.cancelAll()
+                    return (host, data, img)
+                case let .failure(host, shouldCooldown):
+                    if shouldCooldown { LineStore.shared.markImgBad(host) }
+                    if host == primary {
+                        if !waveLaunched { launchNextWave() }
+                    } else {
+                        currentWaveRemaining -= 1
+                        if currentWaveRemaining == 0 { launchNextWave() }
+                    }
+                case .hedgeTick:
+                    if !waveLaunched { launchNextWave() }
+                }
+            }
+            return nil
+        }
+    }
+
+    private func fetchOne(host: String, path: String, targetWidth: CGFloat) async -> FetchEvent {
+        guard let url = URL(string: "https://\(host)\(path)") else {
+            return .failure(host: host, shouldCooldown: false)
+        }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 8
+        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+        do {
+            let (data, resp) = try await session.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
+            if code != 200 {
+                return .failure(host: host, shouldCooldown: !(400..<500).contains(code))
+            }
+            guard let img = Self.decode(data, targetWidth: targetWidth) else {
+                return .failure(host: host, shouldCooldown: true)
+            }
+            return .success(host: host, data: data, img: img)
+        } catch is CancellationError {
+            return .failure(host: host, shouldCooldown: false)
+        } catch let err as URLError where err.code == .cancelled {
+            return .failure(host: host, shouldCooldown: false)
+        } catch {
+            return .failure(host: host, shouldCooldown: !Task.isCancelled)
+        }
     }
 
     /// Decode with optional ImageIO thumbnail downsampling (much cheaper than full-size decode).

@@ -57,6 +57,7 @@ final class LineStore {
     private var apiPool: [APILine]
     private var imgPool: [String]
     private var lastRefresh: Date?
+    private var badImgUntil: [String: Date] = [:]
 
     private let d = UserDefaults.standard
     private enum K {
@@ -78,7 +79,7 @@ final class LineStore {
         }
         if let saved = d.stringArray(forKey: K.imgPool), !saved.isEmpty {
             let missing = Self.builtinIMG.filter { !saved.contains($0) }
-            imgPool = missing + saved
+            imgPool = saved + missing
         } else {
             imgPool = Self.builtinIMG
         }
@@ -91,6 +92,55 @@ final class LineStore {
     func apiHosts() -> [String] { apiLines().map(\.host) }
     func imgHosts() -> [String] { lock.lock(); defer { lock.unlock() }; return imgPool }
     func refreshedAt() -> Date? { lock.lock(); defer { lock.unlock() }; return lastRefresh }
+
+    /// Manual pin first (never duplicated), then healthy hosts, then cooling-down hosts at tail.
+    func orderedImgHosts() -> [String] {
+        let manual = manualIMGHost
+        lock.lock()
+        defer { lock.unlock() }
+        let now = Date()
+        badImgUntil = badImgUntil.filter { $0.value > now }
+        let rest = manual == nil ? imgPool : imgPool.filter { $0 != manual }
+        let healthy = rest.filter { badImgUntil[$0] == nil }
+        let cooling = rest.filter { badImgUntil[$0] != nil }
+        if let manual { return [manual] + healthy + cooling }
+        return healthy + cooling
+    }
+
+    func markImgBad(_ host: String, cooldown: TimeInterval = 60) {
+        lock.lock()
+        badImgUntil[host] = Date().addingTimeInterval(cooldown)
+        lock.unlock()
+    }
+
+    func promoteImgHost(_ host: String) {
+        let isManual = manualIMGHost != nil
+        lock.lock()
+        defer { lock.unlock() }
+        badImgUntil.removeValue(forKey: host)
+        if isManual { return }
+        guard imgPool.first != host else { return }
+        imgPool.removeAll { $0 == host }
+        imgPool.insert(host, at: 0)
+        d.set(imgPool, forKey: K.imgPool)
+    }
+
+    func reorderAPIByLatency(_ latencies: [String: Int]) {
+        guard manualAPIHost == nil, !latencies.isEmpty else { return }
+        lock.lock()
+        apiPool.sort { (latencies[$0.host] ?? Int.max) < (latencies[$1.host] ?? Int.max) }
+        if let data = try? JSONEncoder().encode(apiPool) { d.set(data, forKey: K.apiPool) }
+        lock.unlock()
+    }
+
+    func reorderIMGByLatency(_ latencies: [String: Int]) {
+        guard manualIMGHost == nil, !latencies.isEmpty else { return }
+        lock.lock()
+        for host in latencies.keys { badImgUntil.removeValue(forKey: host) }
+        imgPool.sort { (latencies[$0] ?? Int.max) < (latencies[$1] ?? Int.max) }
+        d.set(imgPool, forKey: K.imgPool)
+        lock.unlock()
+    }
 
     // MARK: - manual selection (nil = automatic)
 
@@ -141,21 +191,23 @@ final class LineStore {
             for line in extraAPI where !merged.contains(where: { $0.host == line.host }) {
                 merged.append(line)
             }
-            apiPool = merged
-            if let data = try? JSONEncoder().encode(merged) { d.set(data, forKey: K.apiPool) }
+            let byHost = Dictionary(merged.map { ($0.host, $0) }, uniquingKeysWith: { first, _ in first })
+            var kept = apiPool.compactMap { byHost[$0.host] }
+            for line in merged where !kept.contains(where: { $0.host == line.host }) {
+                kept.append(line)
+            }
+            apiPool = kept
+            if let data = try? JSONEncoder().encode(kept) { d.set(data, forKey: K.apiPool) }
         } else if !extraAPI.isEmpty {
-            // No official file: fallback extras are the newest known
-            // lines, try them first.
             let fresh = extraAPI.filter { line in !apiPool.contains(where: { $0.host == line.host }) }
-            apiPool = fresh + apiPool
+            apiPool = apiPool + fresh
             if let data = try? JSONEncoder().encode(apiPool) { d.set(data, forKey: K.apiPool) }
         }
         if !extraIMG.isEmpty {
             let fresh = extraIMG.filter { !imgPool.contains($0) }
-            imgPool = fresh + imgPool
+            imgPool = imgPool + fresh
             d.set(imgPool, forKey: K.imgPool)
         }
-        // Only a successful refresh starts the 6h throttle.
         if newAPI != nil || fallbackOk {
             lastRefresh = Date()
             d.set(lastRefresh, forKey: K.lastRefresh)
@@ -189,6 +241,7 @@ final class LineStore {
     private static let probeSession: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 10
+        cfg.timeoutIntervalForResource = 10
         return URLSession(configuration: cfg)
     }()
 

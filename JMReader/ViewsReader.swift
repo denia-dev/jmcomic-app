@@ -542,6 +542,8 @@ private struct ReaderPageView: View {
     let chapterId: String
     let file: String
     @State private var image: UIImage?
+    @State private var failed = false
+    @State private var retryNonce = 0
 
     private var stem: String { (file as NSString).deletingPathExtension }
 
@@ -549,16 +551,36 @@ private struct ReaderPageView: View {
         ZStack {
             if let image {
                 Image(uiImage: image).resizable().aspectRatio(contentMode: .fit)
+            } else if failed {
+                Color.white.opacity(0.05)
+                    .aspectRatio(0.72, contentMode: .fit)
+                    .overlay(
+                        VStack(spacing: 8) {
+                            Image(systemName: "arrow.clockwise").font(.title3)
+                            Text("加载失败，点此重试").font(.caption)
+                        }
+                        .foregroundColor(.gray)
+                    )
+                    .contentShape(Rectangle())
+                    .onTapGesture { retryNonce += 1 }
             } else {
                 Color.white.opacity(0.05)
                     .aspectRatio(0.72, contentMode: .fit)
                     .overlay(ProgressView().tint(.gray))
             }
         }
-        .task(id: chapterId + file) {
-            image = await ImagePipe.shared.load(
+        .task(id: "\(chapterId)#\(file)#\(retryNonce)") {
+            failed = false
+            if retryNonce > 0 { image = nil }
+            let loaded = await ImagePipe.shared.load(
                 path: ImagePipe.pagePath(chapterId: chapterId, file: file),
                 scrambleNum: ImagePipe.splitNum(chapterId: chapterId, stem: stem))
+            if Task.isCancelled { return }
+            if let loaded {
+                image = loaded
+            } else {
+                failed = true
+            }
         }
     }
 }

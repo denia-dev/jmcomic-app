@@ -2383,6 +2383,11 @@ struct LineSettingsView: View {
                 }
             }
         }
+        await MainActor.run {
+            LineStore.shared.reorderAPIByLatency(apiMs)
+            LineStore.shared.reorderIMGByLatency(imgMs)
+            reload()
+        }
     }
 }
 
