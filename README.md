@@ -25,10 +25,10 @@
 
 ## 安装
 
-最新版 **v2.39**，在 [Releases](https://github.com/denia-dev/jmcomic-app/releases/tag/v2.39) 下载附件：
+最新版 **v2.4**，在 [Releases](https://github.com/denia-dev/jmcomic-app/releases/tag/v2.4) 下载附件：
 
 - **iOS**：`JMReader-unsigned.ipa` 用轻松签等工具自签安装（iOS 16+）；或装 `JMReader.mobileconfig` 描述文件，免签名用网页版
-- **Android**：`JMReader-Android-v2.39.apk` 直接安装（Android 8.0+）
+- **Android**：`JMReader-Android-v2.4.apk` 直接安装（Android 8.0+）
 
 ## 版本历史
 
