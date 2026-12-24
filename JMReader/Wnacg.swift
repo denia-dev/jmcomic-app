@@ -894,8 +894,26 @@ struct WnacgReaderView: View {
     @State private var urls: [URL] = []
     @State private var loadFailed = false
     @State private var chromeVisible = true
+    @State private var showBrightness = false
     @State private var currentPage = 1
+    @State private var displayIndex = 0
+    @State private var sliderValue: Double = 0
+    @State private var jumpTarget: Int?
+    @State private var sliderEditing = false
+    @State private var sliderEditEndedAt = Date.distantPast
     @State private var didJump = false
+    // Shared with the JM reader so mode/brightness carry across sources.
+    @AppStorage("reader.mode") private var readerMode = "scroll"
+    @AppStorage("reader.rtl") private var readerRTL = false
+    @AppStorage("reader.brightness") private var readerBrightness = 1.0
+
+    private var paged: Bool { readerMode == "page" }
+    private func displayIndex(forLogical page: Int) -> Int {
+        readerRTL ? max(urls.count - 1 - page, 0) : page
+    }
+    private func logicalPage(forDisplay idx: Int) -> Int {
+        readerRTL ? max(urls.count - 1 - idx, 0) : idx
+    }
 
     var body: some View {
         ZStack {
@@ -908,59 +926,196 @@ struct WnacgReaderView: View {
             } else if urls.isEmpty {
                 ProgressView().tint(.white)
             } else {
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        LazyVStack(spacing: 0) {
-                            ForEach(Array(urls.enumerated()), id: \.offset) { index, url in
-                                WnacgReaderPage(url: url)
-                                    .id(index)
-                                    .onAppear {
-                                        currentPage = index + 1
-                                        WnacgStore.record(comic: comic, page: index + 1)
-                                    }
-                            }
-                            Text("— 本话完 —")
-                                .font(.caption).foregroundColor(.gray)
-                                .padding(.vertical, 24)
-                        }
-                    }
-                    .onTapGesture { chromeVisible.toggle() }
-                    .onAppear {
-                        // Jump to the saved page once the list exists.
-                        if !didJump, startPage > 1, startPage <= urls.count {
-                            didJump = true
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                                proxy.scrollTo(startPage - 1, anchor: .top)
-                            }
-                        }
-                    }
-                }
+                content
             }
-            if chromeVisible {
-                VStack {
-                    HStack(spacing: 12) {
-                        Button { dismiss() } label: {
-                            Image(systemName: "xmark")
-                                .font(.headline).foregroundColor(.white)
+            if readerBrightness < 1 {
+                Color.black.opacity((1 - readerBrightness) * 0.85)
+                    .ignoresSafeArea().allowsHitTesting(false)
+            }
+            if chromeVisible { chromeOverlay }
+        }
+        .statusBarHidden(!chromeVisible)
+        .swipeAnywhereBack(enabled: !sliderEditing && !paged) {
+            if Date().timeIntervalSince(sliderEditEndedAt) > 0.35 { dismiss() }
+        }
+        .onChange(of: chromeVisible) { if !$0 { showBrightness = false } }
+        .onChange(of: readerMode) { _ in
+            if paged { displayIndex = displayIndex(forLogical: currentPage - 1) }
+        }
+        .onChange(of: readerRTL) { _ in
+            if paged { displayIndex = displayIndex(forLogical: currentPage - 1) }
+        }
+        .task { if urls.isEmpty { await load() } }
+    }
+
+    private var content: some View {
+        ScrollViewReader { proxy in
+            Group {
+                if paged { pagedContent } else { scrollContent(proxy: proxy) }
+            }
+            .onChange(of: jumpTarget) { target in
+                guard let target, urls.indices.contains(target) else { return }
+                if paged {
+                    displayIndex = displayIndex(forLogical: target)
+                } else {
+                    withAnimation { proxy.scrollTo(target, anchor: .top) }
+                }
+                jumpTarget = nil
+            }
+        }
+    }
+
+    private func scrollContent(proxy: ScrollViewProxy) -> some View {
+        ScrollView {
+            LazyVStack(spacing: 0) {
+                ForEach(Array(urls.enumerated()), id: \.offset) { index, url in
+                    WnacgReaderPage(url: url)
+                        .id(index)
+                        .onAppear {
+                            guard currentPage != index + 1 else { return }
+                            currentPage = index + 1
+                            sliderValue = Double(index)
+                            WnacgStore.record(comic: comic, page: index + 1)
                         }
-                        Text(comic.title)
-                            .font(.subheadline).foregroundColor(.white)
-                            .lineLimit(1)
-                        Spacer()
-                        if !urls.isEmpty {
-                            Text("\(currentPage) / \(urls.count)")
-                                .font(.caption).foregroundColor(.white)
-                        }
-                    }
-                    .padding(.horizontal, 16).padding(.vertical, 10)
-                    .background(Color.black.opacity(0.55))
-                    Spacer()
+                }
+                Text("— 本话完 —")
+                    .font(.caption).foregroundColor(.gray)
+                    .padding(.vertical, 24)
+            }
+        }
+        .onTapGesture {
+            withAnimation(.easeInOut(duration: 0.2)) { chromeVisible.toggle() }
+        }
+        .onAppear {
+            if !didJump, startPage > 1, startPage <= urls.count {
+                didJump = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                    proxy.scrollTo(startPage - 1, anchor: .top)
                 }
             }
         }
-        .statusBarHidden(!chromeVisible)
-        .swipeAnywhereBack { dismiss() }
-        .task { if urls.isEmpty { await load() } }
+    }
+
+    private var pagedContent: some View {
+        TabView(selection: $displayIndex) {
+            ForEach(urls.indices, id: \.self) { dIdx in
+                let logical = logicalPage(forDisplay: dIdx)
+                ZStack {
+                    WnacgReaderPage(url: urls[logical])
+                    HStack(spacing: 0) {
+                        tapZone { stepPage(displayDelta: readerRTL ? 1 : -1) }
+                        tapZone {
+                            withAnimation(.easeInOut(duration: 0.2)) { chromeVisible.toggle() }
+                        }
+                        tapZone { stepPage(displayDelta: readerRTL ? -1 : 1) }
+                    }
+                }
+                .tag(dIdx)
+            }
+        }
+        .tabViewStyle(.page(indexDisplayMode: .never))
+        .onChange(of: displayIndex) { newValue in
+            let logical = logicalPage(forDisplay: newValue)
+            if currentPage != logical + 1 {
+                currentPage = logical + 1
+                sliderValue = Double(logical)
+                WnacgStore.record(comic: comic, page: logical + 1)
+            }
+        }
+    }
+
+    private func tapZone(action: @escaping () -> Void) -> some View {
+        Color.clear
+            .contentShape(Rectangle())
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .onTapGesture { action() }
+    }
+
+    private func stepPage(displayDelta: Int) {
+        let next = displayIndex + displayDelta
+        guard urls.indices.contains(next) else { return }
+        withAnimation { displayIndex = next }
+    }
+
+    private var chromeOverlay: some View {
+        VStack {
+            HStack(spacing: 10) {
+                Button { dismiss() } label: {
+                    Image(systemName: "chevron.left").font(.headline)
+                        .padding(9).glassSurface(Circle(), interactive: true)
+                }
+                Text(comic.title)
+                    .font(.subheadline).lineLimit(1)
+                    .padding(.horizontal, 10).padding(.vertical, 6)
+                    .glassSurface(RoundedRectangle(cornerRadius: 10))
+                Spacer()
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) { showBrightness.toggle() }
+                } label: {
+                    Image(systemName: "sun.max").font(.subheadline)
+                        .padding(9).glassSurface(Circle(), interactive: true)
+                }
+                Menu {
+                    Button(paged ? "上下卷轴" : "✓ 上下卷轴") { readerMode = "scroll" }
+                    Button(paged ? "✓ 横向翻页" : "横向翻页") { readerMode = "page" }
+                    if paged {
+                        Divider()
+                        Button(readerRTL ? "从左往右" : "✓ 从左往右") { readerRTL = false }
+                        Button(readerRTL ? "✓ 从右往左" : "从右往左") { readerRTL = true }
+                    }
+                } label: {
+                    Image(systemName: "rectangle.split.2x1").font(.subheadline)
+                        .padding(9).glassSurface(Circle(), interactive: true)
+                }
+                if !urls.isEmpty {
+                    Text("\(currentPage) / \(urls.count)")
+                        .font(.caption)
+                        .padding(.horizontal, 10).padding(.vertical, 6)
+                        .glassSurface(RoundedRectangle(cornerRadius: 10))
+                }
+            }
+            .foregroundColor(.white)
+            .padding(.horizontal, 12)
+            Spacer()
+            if showBrightness {
+                HStack(spacing: 8) {
+                    Image(systemName: "sun.min").font(.footnote)
+                    Slider(value: $readerBrightness, in: 0.15...1) { editing in
+                        sliderEditing = editing
+                        if !editing { sliderEditEndedAt = Date() }
+                    }
+                    .tint(accentPink)
+                    Image(systemName: "sun.max").font(.footnote)
+                }
+                .foregroundColor(.white)
+                .padding(.horizontal, 14).padding(.vertical, 4)
+                .frame(width: 260)
+                .glassSurface(RoundedRectangle(cornerRadius: 24))
+                .padding(.bottom, 8)
+                .transition(.opacity)
+            }
+            if !urls.isEmpty {
+                HStack(spacing: 10) {
+                    Text("\(currentPage) / \(urls.count)")
+                        .font(.footnote).foregroundColor(accentPink)
+                        .fixedSize()
+                    Slider(value: $sliderValue,
+                           in: 0...Double(max(urls.count - 1, 1)), step: 1) { editing in
+                        sliderEditing = editing
+                        if !editing {
+                            sliderEditEndedAt = Date()
+                            jumpTarget = Int(sliderValue)
+                        }
+                    }
+                    .tint(accentPink)
+                }
+                .font(.subheadline).foregroundColor(.white)
+                .padding(.horizontal, 16).padding(.vertical, 10)
+                .glassSurface(RoundedRectangle(cornerRadius: 30))
+                .padding(.horizontal, 10).padding(.bottom, 8)
+            }
+        }
+        .transition(.opacity)
     }
 
     private func load() async {
@@ -968,6 +1123,8 @@ struct WnacgReaderView: View {
         do {
             urls = try await WnacgClient.shared.pageURLs(aid: comic.aid)
             currentPage = min(max(1, startPage), max(1, urls.count))
+            sliderValue = Double(currentPage - 1)
+            displayIndex = displayIndex(forLogical: currentPage - 1)
             WnacgStore.record(comic: comic, page: currentPage)
         } catch {
             loadFailed = true
