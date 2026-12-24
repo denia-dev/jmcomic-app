@@ -1,21 +1,34 @@
 package com.denia.jmreader
 
 import android.util.Base64
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.FormBody
 import okhttp3.OkHttpClient
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.TimeUnit
 import javax.crypto.Cipher
 import javax.crypto.spec.SecretKeySpec
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 // JM Web API — protocol reverse-engineered & verified live 2026-11-01/02.
 // Signing: Token = md5(ts + seed); Tokenparam = "<ts>,<jm3_version>".
@@ -44,7 +57,38 @@ object JmApi {
     private val bootstrapMutex = Mutex()
     @Volatile private var bootstrapped = false
 
-    class ApiException(message: String) : Exception(message)
+    class ApiException(message: String, val statusCode: Int = 0) : Exception(message)
+
+    /** 仅网络异常或 5xx 才触发域名熔断；404/403 等单页资源错误不误伤健康节点。 */
+    private fun shouldCooldownHost(e: Throwable): Boolean = when (e) {
+        is IOException -> true
+        is ApiException -> e.statusCode == 0 || e.statusCode >= 500
+        else -> false
+    }
+
+    /** Body 读取也收进可取消协程：竞速取消时 call.cancel() 全程有效，
+     *  慢节点不会拖住整轮竞速。 */
+    private suspend fun <T> OkHttpClient.executeCancellable(
+        req: Request,
+        read: (Response) -> T,
+    ): T = suspendCancellableCoroutine { cont ->
+        val call = newCall(req)
+        cont.invokeOnCancellation { call.cancel() }
+        call.enqueue(object : Callback {
+            override fun onResponse(call: Call, response: Response) {
+                if (!cont.isActive) { response.close(); return }
+                try {
+                    val result = response.use { read(it) }
+                    if (cont.isActive) cont.resume(result)
+                } catch (e: Throwable) {
+                    if (cont.isActive) cont.resumeWithException(e)
+                }
+            }
+            override fun onFailure(call: Call, e: IOException) {
+                if (cont.isActive) cont.resumeWithException(e)
+            }
+        })
+    }
 
     private fun md5(s: String): String {
         val d = MessageDigest.getInstance("MD5").digest(s.toByteArray(Charsets.UTF_8))
@@ -69,24 +113,60 @@ object JmApi {
         bootstrapped = true
     }
 
-    /** Probe the pool hosts (a host that just failed goes last) and keep the
-     *  first one that answers /setting. Pool order comes from Lines. */
+    /** 3 节点分波竞速 /setting：手动线路且未刚失败时先单试一次，
+     *  其余候选排除已试过的节点后按每波 3 个竞速，胜出立即取消同波其余请求。 */
     private suspend fun selectHost(failedHost: String?) {
         bootstrapMutex.withLock {
             val pool = Lines.orderedApiHosts()
             val ordered = if (failedHost == null) pool
                           else pool.filter { it != failedHost } + failedHost
-            for (host in ordered) {
+            if (ordered.isEmpty()) return@withLock
+            val tried = HashSet<String>()
+            if (Lines.apiManual.isNotEmpty() && Lines.apiManual != failedHost && ordered.contains(Lines.apiManual)) {
+                val manual = Lines.apiManual
+                tried.add(manual)
                 try {
-                    val d = request("GET", "setting", emptyMap(), null, skipBootstrap = true, host = host)
-                    apiHost = host
-                    Lines.preferredApi = host
-                    version = d.optString("jm3_version", version)
-                    d.optString("img_host").takeIf { it.isNotEmpty() }?.let { Lines.noteSettingImgHost(it) }
+                    val d = request("GET", "setting", emptyMap(), null, skipBootstrap = true, host = manual)
+                    applySelectedHost(manual, d)
                     return@withLock
-                } catch (e: Exception) { /* try next host */ }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) { /* 手动线路失败，继续分波竞速其余节点 */ }
+            }
+            val candidates = ordered.filter { it !in tried }
+            for (wave in candidates.chunked(3)) {
+                val won = coroutineScope {
+                    val winner = CompletableDeferred<Pair<String, JSONObject>?>()
+                    val remaining = AtomicInteger(wave.size)
+                    val jobs = wave.map { host ->
+                        launch(Dispatchers.IO) {
+                            try {
+                                val d = request("GET", "setting", emptyMap(), null, skipBootstrap = true, host = host)
+                                winner.complete(host to d)
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (_: Exception) {
+                                if (remaining.decrementAndGet() == 0) winner.complete(null)
+                            }
+                        }
+                    }
+                    val res = winner.await()
+                    jobs.forEach { it.cancel() }
+                    res
+                }
+                if (won != null) {
+                    applySelectedHost(won.first, won.second)
+                    return@withLock
+                }
             }
         }
+    }
+
+    private fun applySelectedHost(host: String, d: JSONObject) {
+        apiHost = host
+        Lines.preferredApi = host
+        version = d.optString("jm3_version", version)
+        d.optString("img_host").takeIf { it.isNotEmpty() }?.let { Lines.noteSettingImgHost(it) }
     }
 
     /** Signed GET; returns decrypted `data` as JSONObject (or throws). */
@@ -141,52 +221,55 @@ object JmApi {
         throw ApiException("网络连接失败，请检查网络后重试")
     }
 
-    private suspend fun executeOnce(method: String, path: String, params: Map<String, String>, form: Map<String, String>?, host: String = apiHost): Any {
-        return withContext(Dispatchers.IO) {
-            val (token, tokenParam) = tokenPair()
-            val allParams = mapOf("lang" to "TW") + params
-            val url = StringBuilder("https://$host/$path")
-            url.append("?")
-            url.append(allParams.entries.joinToString("&") { "${it.key}=${java.net.URLEncoder.encode(it.value, "UTF-8")}" })
-            // Header set must mirror the verified web-client fingerprint exactly:
-            // probes with a plain Android UA (and no Origin/Referer) hang at the API edge.
-            val builder = Request.Builder().url(url.toString())
-                .header("token", token)
-                .header("tokenparam", tokenParam)
-                .header("User-Agent", "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.7 Mobile/15E148 Safari/604.1")
-                .header("Accept", "*/*")
-                .header("Origin", "https://jmapp3.cc")
-                .header("Referer", "https://jmapp3.cc/")
-                .header("Accept-Language", "zh-CN,zh-Hans;q=0.9")
-            authToken?.let { builder.header("Authorization", "Bearer $it") }
-            authCookie?.let { builder.header("Cookie", "AVS=$it") }
-            if (method == "POST") {
-                val fb = FormBody.Builder()
-                form?.forEach { (k, v) -> fb.add(k, v) }
-                builder.post(fb.build())
+    private suspend fun executeOnce(
+        method: String,
+        path: String,
+        params: Map<String, String>,
+        form: Map<String, String>?,
+        host: String = apiHost,
+    ): Any {
+        val (token, tokenParam) = tokenPair()
+        val allParams = mapOf("lang" to "TW") + params
+        val url = StringBuilder("https://$host/$path")
+        url.append("?")
+        url.append(allParams.entries.joinToString("&") { "${it.key}=${java.net.URLEncoder.encode(it.value, "UTF-8")}" })
+        // Header set must mirror the verified web-client fingerprint exactly:
+        // probes with a plain Android UA (and no Origin/Referer) hang at the API edge.
+        val builder = Request.Builder().url(url.toString())
+            .header("token", token)
+            .header("tokenparam", tokenParam)
+            .header("User-Agent", "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.7 Mobile/15E148 Safari/604.1")
+            .header("Accept", "*/*")
+            .header("Origin", "https://jmapp3.cc")
+            .header("Referer", "https://jmapp3.cc/")
+            .header("Accept-Language", "zh-CN,zh-Hans;q=0.9")
+        authToken?.let { builder.header("Authorization", "Bearer $it") }
+        authCookie?.let { builder.header("Cookie", "AVS=$it") }
+        if (method == "POST") {
+            val fb = FormBody.Builder()
+            form?.forEach { (k, v) -> fb.add(k, v) }
+            builder.post(fb.build())
+        }
+        return client.executeCancellable(builder.build()) { resp ->
+            val body = resp.body?.string() ?: throw ApiException("空响应")
+            val env = JSONObject(body)
+            val code = env.optInt("code", -1)
+            if (code != 200) {
+                val msg = env.optString("errorMsg", "请求失败 ($code)")
+                throw ApiException(msg.ifEmpty { "请求失败 ($code)" }, code)
             }
-            client.newCall(builder.build()).execute().use { resp ->
-                val body = resp.body?.string() ?: throw ApiException("空响应")
-                val env = JSONObject(body)
-                val code = env.optInt("code", -1)
-                if (code != 200) {
-                    val msg = env.optString("errorMsg", "请求失败 ($code)")
-                    throw ApiException(msg.ifEmpty { "请求失败 ($code)" })
+            val data = env.opt("data") ?: throw ApiException("无数据")
+            when (data) {
+                is JSONObject -> data
+                is JSONArray -> data
+                is String -> {
+                    if (data.isEmpty()) JSONObject()
+                    else try {
+                        val text = decrypt(data, token).trim()
+                        if (text.startsWith("[")) JSONArray(text) else JSONObject(text)
+                    } catch (e: Exception) { JSONObject().put("_raw", data) }
                 }
-                val data = env.opt("data") ?: throw ApiException("无数据")
-                when (data) {
-                    is JSONObject -> data
-                    is JSONArray -> data
-                    is String -> {
-                        if (data.isEmpty()) JSONObject()
-                        else try {
-                            val text = decrypt(data, token).trim()
-                            if (text.startsWith("[")) JSONArray(text) else JSONObject(text)
-                        }
-                        catch (e: Exception) { JSONObject().put("_raw", data) }
-                    }
-                    else -> JSONObject().put("_raw", data.toString())
-                }
+                else -> JSONObject().put("_raw", data.toString())
             }
         }
     }
@@ -292,7 +375,34 @@ object JmApi {
     }
 
     suspend fun album(id: String): JSONObject = call("album", mapOf("id" to id))
-    suspend fun chapter(id: String): JSONObject = call("chapter", mapOf("id" to id))
+    private fun isReadableChapter(d: JSONObject): Boolean {
+        val arr = d.optJSONArray("images") ?: return false
+        for (i in 0 until arr.length()) {
+            if (arr.optString(i).isNotBlank()) return true
+        }
+        return false
+    }
+
+    suspend fun chapter(id: String): JSONObject {
+        val params = mapOf("id" to id)
+        val first = call("chapter", params)
+        if (isReadableChapter(first)) return first
+        val tried = HashSet<String>().apply { add(apiHost) }
+        for (host in Lines.orderedApiHosts()) {
+            if (!tried.add(host)) continue
+            val candidate = try {
+                callOnHost("chapter", params, host)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) { continue }
+            if (isReadableChapter(candidate)) {
+                Lines.preferredApi = host
+                apiHost = host
+                return candidate
+            }
+        }
+        throw ApiException("章节图片列表暂不可用，请重试或切换线路")
+    }
 
     // ---------- comments (forum, mode=manhua) — ported from iOS v2.33 ----------
 
@@ -523,29 +633,107 @@ object JmApi {
     fun coverUrl(id: String) = "https://$imgHost/media/albums/${id}_3x4.jpg"
     fun photoUrl(chapterId: String, file: String) = "https://$imgHost/media/photos/$chapterId/$file"
 
-    suspend fun fetchBytes(url: String, fast: Boolean = false): ByteArray = withContext(Dispatchers.IO) {
+    suspend fun fetchBytes(url: String, fast: Boolean = false): ByteArray {
         val req = Request.Builder().url(url)
             .header("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36")
             .build()
-        (if (fast) imgClient else client).newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) throw ApiException("图片加载失败 ${resp.code}")
+        return (if (fast) imgClient else client).executeCancellable(req) { resp ->
+            if (!resp.isSuccessful) throw ApiException("图片加载失败 ${resp.code}", resp.code)
             resp.body?.bytes() ?: throw ApiException("图片为空")
         }
     }
 
-    /** Fetch one reader page, rotating through the image-host pool: the
-     *  first host that answers wins and is promoted to the front of the
-     *  pool. Image hosts flap per ISP/region on direct connections, and
-     *  the single-host URL had no fallback (regression report 2026-11-19:
-     *  every image dead when the front host was unreachable). */
+    /** 首位节点 1.5s 对冲：健康时 0 多余请求，慢时拉起 2 个备份并发；
+     *  其余节点每波 3 个竞速。失败节点（网络/5xx）短时熔断沉底。 */
     suspend fun fetchPhoto(chapterId: String, file: String): ByteArray {
+        val hosts = Lines.orderedImgHosts()
+        if (hosts.isEmpty()) throw ApiException("没有可用图片线路")
         var last: Exception? = null
-        for (h in Lines.orderedImgHosts()) {
-            try {
-                val b = fetchBytes("https://$h/media/photos/$chapterId/$file", fast = true)
-                Lines.promoteImgHost(h)
-                return b
-            } catch (e: Exception) { last = e }
+        val remainingHosts: List<String> = if (!Lines.isImgHostCoolingDown(hosts.first())) {
+            val hedgeGroup = hosts.take(3)
+            var hedgeErr: Exception? = null
+            val won = coroutineScope {
+                val winner = CompletableDeferred<Pair<String, ByteArray>?>()
+                val remaining = AtomicInteger(hedgeGroup.size)
+                val primaryDone = CompletableDeferred<Unit>()
+                val jobs = mutableListOf<kotlinx.coroutines.Job>()
+                jobs += launch(Dispatchers.IO) {
+                    val h = hedgeGroup[0]
+                    try {
+                        val b = fetchBytes("https://$h/media/photos/$chapterId/$file", fast = true)
+                        winner.complete(h to b)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        hedgeErr = e
+                        if (shouldCooldownHost(e)) Lines.markImgHostFailed(h)
+                        if (remaining.decrementAndGet() == 0) winner.complete(null)
+                    } finally {
+                        primaryDone.complete(Unit)
+                    }
+                }
+                val backups = hedgeGroup.drop(1)
+                if (backups.isNotEmpty()) {
+                    jobs += launch(Dispatchers.IO) {
+                        withTimeoutOrNull(1_500L) { primaryDone.await() }
+                        if (winner.isCompleted) return@launch
+                        backups.forEach { h ->
+                            launch(Dispatchers.IO) {
+                                try {
+                                    val b = fetchBytes("https://$h/media/photos/$chapterId/$file", fast = true)
+                                    winner.complete(h to b)
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (e: Exception) {
+                                    hedgeErr = e
+                                    if (shouldCooldownHost(e)) Lines.markImgHostFailed(h)
+                                    if (remaining.decrementAndGet() == 0) winner.complete(null)
+                                }
+                            }
+                        }
+                    }
+                }
+                val res = winner.await()
+                jobs.forEach { it.cancel() }
+                res
+            }
+            if (won != null) {
+                Lines.promoteImgHost(won.first)
+                return won.second
+            }
+            if (hedgeErr != null) last = hedgeErr
+            hosts.drop(hedgeGroup.size)
+        } else {
+            hosts
+        }
+        for (wave in remainingHosts.chunked(3)) {
+            var waveErr: Exception? = null
+            val won = coroutineScope {
+                val winner = CompletableDeferred<Pair<String, ByteArray>?>()
+                val remaining = AtomicInteger(wave.size)
+                val jobs = wave.map { h ->
+                    launch(Dispatchers.IO) {
+                        try {
+                            val b = fetchBytes("https://$h/media/photos/$chapterId/$file", fast = true)
+                            winner.complete(h to b)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            waveErr = e
+                            if (shouldCooldownHost(e)) Lines.markImgHostFailed(h)
+                            if (remaining.decrementAndGet() == 0) winner.complete(null)
+                        }
+                    }
+                }
+                val res = winner.await()
+                jobs.forEach { it.cancel() }
+                res
+            }
+            if (won != null) {
+                Lines.promoteImgHost(won.first)
+                return won.second
+            }
+            if (waveErr != null) last = waveErr
         }
         throw last ?: ApiException("图片加载失败")
     }
@@ -565,7 +753,7 @@ object JmApi {
         return try {
             request("GET", "setting", emptyMap(), null, skipBootstrap = true, host = host)
             (System.nanoTime() - t0) / 1_000_000
-        } catch (e: Exception) { null }
+        } catch (e: CancellationException) { throw e } catch (e: Exception) { null }
     }
 
     /** The official domain file is base64 AES-256-ECB, key = md5(secret) hex

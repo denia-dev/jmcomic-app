@@ -14,6 +14,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -49,13 +50,18 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.util.concurrent.ConcurrentHashMap
 
 /** Small in-memory cache of decoded reader pages. The next-chapter
  * preload warms it, and ReaderPage reads through it, so flipping to the
@@ -64,8 +70,31 @@ object ReaderCache {
     private val map = object : LinkedHashMap<String, Bitmap>(32, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Bitmap>): Boolean = size > 28
     }
+    private val loadScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val inFlight = ConcurrentHashMap<String, Deferred<Bitmap>>()
     @Synchronized fun get(chapterId: String, file: String): Bitmap? = map["$chapterId/$file"]
     @Synchronized fun put(chapterId: String, file: String, bmp: Bitmap) { map["$chapterId/$file"] = bmp }
+
+    /** 合并同页并发请求（可见页与预加载不会重复拉图），反混淆在后台线程执行。 */
+    suspend fun getOrLoad(chapterId: String, file: String): Bitmap {
+        get(chapterId, file)?.let { return it }
+        val key = "$chapterId/$file"
+        val deferred = inFlight.computeIfAbsent(key) {
+            loadScope.async {
+                try {
+                    val bytes = JmApi.fetchPhoto(chapterId, file)
+                    val decoded = withContext(Dispatchers.Default) {
+                        Descramble.decode(bytes, chapterId, file)
+                    }
+                    put(chapterId, file, decoded)
+                    decoded
+                } finally {
+                    inFlight.remove(key)
+                }
+            }
+        }
+        return deferred.await()
+    }
 }
 
 /** Chapter-info cache: stepping chapters (above all the preloaded next
@@ -318,8 +347,7 @@ fun ReaderScreen(dest: ReaderDest, router: Router) {
                     val nfiles = (0 until (nimgs?.length() ?: 0)).map { nimgs!!.optString(it) }
                     for ((n, f) in nfiles.take(6).withIndex()) {
                         if (ReaderCache.get(next.first, f) == null) {
-                            val bytes = JmApi.fetchPhoto(next.first, f)
-                            ReaderCache.put(next.first, f, Descramble.decode(bytes, next.first, f))
+                            ReaderCache.getOrLoad(next.first, f)
                         }
                         if (n == 0) nextPreview = ReaderCache.get(next.first, f)
                     }
@@ -358,6 +386,23 @@ fun ReaderScreen(dest: ReaderDest, router: Router) {
                 if (files.isEmpty()) return@LaunchedEffect
                 ReadingStats.recordPage(chapterId, pageNow - 1, files.size)
                 ReadHistory.record(cur.albumId, cur.albumTitle, chapterId, pageNow)
+            }
+            // 当前章向前预加载 4 页（顺序拉取，不发并发风暴）
+            LaunchedEffect(pageNow, chapterId, files.size) {
+                if (files.isEmpty()) return@LaunchedEffect
+                val start = pageNow.coerceAtMost(files.size)
+                val end = (start + 4).coerceAtMost(files.size)
+                withContext(Dispatchers.IO) {
+                    for (i in start until end) {
+                        val f = files[i]
+                        if (ReaderCache.get(chapterId, f) != null) continue
+                        try {
+                            ReaderCache.getOrLoad(chapterId, f)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {}
+                    }
+                }
             }
 
             fun stepChapter(delta: Int) {
@@ -581,14 +626,17 @@ private fun ChapterNavRow(curIdx: Int, series: List<Pair<String, String>>, onSte
 private fun ReaderPage(chapterId: String, file: String) {
     var bmp by remember(chapterId, file) { mutableStateOf<Bitmap?>(ReaderCache.get(chapterId, file)) }
     var failed by remember(chapterId, file) { mutableStateOf(false) }
-    LaunchedEffect(chapterId, file) {
+    var retryTick by remember(chapterId, file) { mutableIntStateOf(0) }
+    LaunchedEffect(chapterId, file, retryTick) {
         if (bmp != null) return@LaunchedEffect
+        failed = false
         try {
-            val bytes = JmApi.fetchPhoto(chapterId, file)
-            val decoded = Descramble.decode(bytes, chapterId, file)
-            ReaderCache.put(chapterId, file, decoded)
-            bmp = decoded
-        } catch (e: Exception) { failed = true }
+            bmp = ReaderCache.getOrLoad(chapterId, file)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            failed = true
+        }
     }
     val b = bmp
     if (b != null) {
@@ -597,8 +645,12 @@ private fun ReaderPage(chapterId: String, file: String) {
             contentScale = ContentScale.FillWidth, modifier = Modifier.fillMaxWidth()
         )
     } else {
-        Box(Modifier.fillMaxWidth().aspectRatio(0.72f), contentAlignment = Alignment.Center) {
-            if (failed) Text("这一页加载失败", color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
+        Box(
+            Modifier.fillMaxWidth().aspectRatio(0.72f)
+                .then(if (failed) Modifier.clickable { retryTick++ } else Modifier),
+            contentAlignment = Alignment.Center
+        ) {
+            if (failed) Text("这一页加载失败，点此重试", color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
             else CircularProgressIndicator(color = Pink)
         }
     }

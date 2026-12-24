@@ -14,8 +14,14 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 
 // ---------------- Settings (mirrors the iOS SettingsView grouping) ----------------
@@ -197,11 +203,24 @@ fun LinesScreen(router: Router) {
             Button(onClick = {
                 if (testingApi) return@Button
                 testingApi = true
+                apiLat = emptyMap()
                 scope.launch {
                     val out = mutableMapOf<String, Long?>()
-                    for (line in Lines.apiPool) { out[line.host] = JmApi.probeApiHost(line.host) }
-                    apiLat = out
-                    testingApi = false
+                    val sem = Semaphore(4)
+                    try {
+                        coroutineScope {
+                            Lines.apiPool.map { line ->
+                                async {
+                                    val ms = sem.withPermit { JmApi.probeApiHost(line.host) }
+                                    out[line.host] = ms
+                                    apiLat = out.toMap()
+                                }
+                            }.awaitAll()
+                        }
+                        Lines.reorderApiByLatency(out)
+                    } finally {
+                        testingApi = false
+                    }
                 }
             }, enabled = !testingApi, shape = RoundedCornerShape(14.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = Pink),
@@ -221,17 +240,34 @@ fun LinesScreen(router: Router) {
             Button(onClick = {
                 if (testingImg) return@Button
                 testingImg = true
+                imgLat = emptyMap()
                 scope.launch {
                     val out = mutableMapOf<String, Long?>()
-                    for (host in Lines.imgPool) {
-                        val t0 = System.nanoTime()
-                        out[host] = try {
-                            JmApi.fetchBytes("https://$host/media/albums/310311_3x4.jpg")
-                            (System.nanoTime() - t0) / 1_000_000
-                        } catch (e: Exception) { null }
+                    val sem = Semaphore(4)
+                    try {
+                        coroutineScope {
+                            Lines.imgPool.map { host ->
+                                async {
+                                    sem.withPermit {
+                                        val t0 = System.nanoTime()
+                                        val ms = try {
+                                            JmApi.fetchBytes("https://$host/media/albums/310311_3x4.jpg", fast = true)
+                                            (System.nanoTime() - t0) / 1_000_000
+                                        } catch (e: CancellationException) {
+                                            throw e
+                                        } catch (e: Exception) {
+                                            null
+                                        }
+                                        out[host] = ms
+                                        imgLat = out.toMap()
+                                    }
+                                }
+                            }.awaitAll()
+                        }
+                        Lines.reorderImgByLatency(out)
+                    } finally {
+                        testingImg = false
                     }
-                    imgLat = out
-                    testingImg = false
                 }
             }, enabled = !testingImg, shape = RoundedCornerShape(14.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = Pink),

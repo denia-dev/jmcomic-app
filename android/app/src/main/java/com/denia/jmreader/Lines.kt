@@ -8,6 +8,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.ConcurrentHashMap
 
 /** API / image host pools (mirror of the iOS LineStore). Pools hold ONLY
  * official JM domains — requests carry the login token, so third-party
@@ -111,9 +112,40 @@ object Lines {
         return out
     }
 
+    // 60 秒短时熔断表：仅对网络超时/断连/5xx 生效，404 不会误伤健康节点
+    private val badImgUntil = ConcurrentHashMap<String, Long>()
+    private const val IMG_COOLDOWN_MS = 60_000L
+
+    fun markImgHostFailed(host: String) {
+        if (host == imgManual) return
+        badImgUntil[host] = System.currentTimeMillis() + IMG_COOLDOWN_MS
+    }
+
+    fun isImgHostCoolingDown(host: String): Boolean {
+        val until = badImgUntil[host] ?: return false
+        if (System.currentTimeMillis() >= until) {
+            badImgUntil.remove(host)
+            return false
+        }
+        return true
+    }
+
+    @Synchronized
     fun orderedImgHosts(): List<String> {
-        if (imgManual.isEmpty() || !imgPool.contains(imgManual)) return imgPool
-        return listOf(imgManual) + imgPool.filter { it != imgManual }
+        val base = if (imgManual.isEmpty() || !imgPool.contains(imgManual)) {
+            imgPool
+        } else {
+            listOf(imgManual) + imgPool.filter { it != imgManual }
+        }
+        val now = System.currentTimeMillis()
+        val healthy = mutableListOf<String>()
+        val cooled = mutableListOf<String>()
+        for (h in base) {
+            val until = badImgUntil[h]
+            if (h != imgManual && until != null && until > now) cooled.add(h)
+            else healthy.add(h)
+        }
+        return healthy + cooled
     }
 
     fun currentImgHost(): String = orderedImgHosts().firstOrNull() ?: BUILTIN_IMG[0]
@@ -133,7 +165,9 @@ object Lines {
     /** A host that just served an image moves to the front of the pool, so
      *  one unreachable front host stops breaking every image. A manual pin
      *  is the user's own choice and is left alone. */
+    @Synchronized
     fun promoteImgHost(host: String) {
+        badImgUntil.remove(host)
         if (imgManual.isNotEmpty() || !imgPool.contains(host)) return
         if (imgPool.firstOrNull() == host) { JmApi.imgHost = host; return }
         imgPool = listOf(host) + imgPool.filter { it != host }
@@ -141,13 +175,38 @@ object Lines {
         JmApi.imgHost = currentImgHost()
     }
 
-    /** /setting reports an official image host; adopt it into the pool. */
+    /** /setting 返回的域名追加到尾部，避免把不通的新域名顶到第 1 位。 */
+    @Synchronized
     fun noteSettingImgHost(host: String) {
         val h = host.removePrefix("https://").removePrefix("http://").trimEnd('/')
         if (h.isEmpty() || imgPool.contains(h)) return
-        imgPool = listOf(h) + imgPool
+        imgPool = if (imgPool.isEmpty()) listOf(h) else imgPool + h
         persist()
         if (imgManual.isEmpty()) JmApi.imgHost = currentImgHost()
+    }
+
+    /** 仅在自动模式按测速结果重排；手动固定模式下保持用户列表顺序不动。 */
+    @Synchronized
+    fun reorderApiByLatency(latencies: Map<String, Long?>) {
+        if (apiManual.isNotEmpty()) return
+        apiPool = apiPool.sortedBy { latencies[it.host] ?: Long.MAX_VALUE }
+        val fastest = apiPool.firstOrNull { latencies[it.host] != null }?.host
+        if (fastest != null) {
+            preferredApi = fastest
+            JmApi.apiHost = fastest
+        }
+        persist()
+    }
+
+    @Synchronized
+    fun reorderImgByLatency(latencies: Map<String, Long?>) {
+        latencies.forEach { (h, ms) ->
+            if (ms != null) badImgUntil.remove(h) else markImgHostFailed(h)
+        }
+        if (imgManual.isNotEmpty()) return
+        imgPool = imgPool.sortedBy { latencies[it] ?: Long.MAX_VALUE }
+        persist()
+        JmApi.imgHost = currentImgHost()
     }
 
     /** Refresh pools from the official domain file; the fallback list only
@@ -161,7 +220,12 @@ object Lines {
                 val text = String(JmApi.fetchBytes(url), Charsets.UTF_8)
                 val lines = JmApi.decryptDomainFile(text)
                 if (!lines.isNullOrEmpty()) {
-                    apiPool = lines.map { Line(it.first, it.second) }
+                    val freshMap = lines.associate { it.first to Line(it.first, it.second) }
+                    // 保留当前池中仍有效的线路顺序（不冲掉测速结果），新增线路追加到尾部
+                    val kept = apiPool.mapNotNull { freshMap[it.host] }
+                    val added = lines.filter { l -> kept.none { it.host == l.first } }
+                        .map { Line(it.first, it.second) }
+                    apiPool = kept + added
                     changed = true
                     officialOk = true
                     break
@@ -189,9 +253,8 @@ object Lines {
             if (imgArr != null) {
                 val extra = (0 until imgArr.length()).map { imgArr.optString(it) }
                     .filter { it.isNotEmpty() && !imgPool.contains(it) }
-                // Fallback image hosts go first — appended at the tail
-                // they were never reached behind dead built-in hosts.
-                if (extra.isNotEmpty()) { imgPool = extra + imgPool; changed = true }
+                // 新域名追加到尾部，不冲掉已测速/已提权的可用线路
+                if (extra.isNotEmpty()) { imgPool = imgPool + extra; changed = true }
             }
         } catch (e: Exception) {}
         // Only a successful refresh starts the 6h throttle; a failed one
