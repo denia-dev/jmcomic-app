@@ -557,10 +557,11 @@ object DownloadManager {
     }
 
     /** Drop finished (done/failed) job rows, iOS clearFinished. Running
-     *  jobs stay; downloaded files and staged pages are untouched, so a
-     *  cleared failure can still resume by re-enqueueing. */
+     *  and paused jobs stay — paused rows are the only resume entry for
+     *  staged pages, so clearing must never drop them. Downloaded files
+     *  and staged pages are untouched. */
     fun clearFinished() {
-        tasks.removeAll { it.state != State.RUNNING }
+        tasks.removeAll { it.state == State.DONE || it.state == State.FAILED }
         saveTasks()
     }
 
@@ -675,25 +676,17 @@ object DownloadManager {
                 val safeTitle = task.title.replace(Regex("[\\\\/:*?\"<>|]"), "_").take(40)
                 val outFile = File(dir(appCtx), "${task.albumId}_$safeTitle.pdf")
                 val tmpFile = File(dir(appCtx), ".tmp-${task.albumId}.pdf")
-                val doc = android.graphics.pdf.PdfDocument()
+                val pageFiles = fetchers.indices.map { pageFile(stage, it) }
                 try {
-                    for (idx in fetchers.indices) {
-                        val bmp = BitmapFactory.decodeFile(pageFile(stage, idx).absolutePath)
-                            ?: throw IllegalStateException("bad page $idx")
-                        val info = android.graphics.pdf.PdfDocument.PageInfo
-                            .Builder(bmp.width, bmp.height, idx + 1).create()
-                        val page = doc.startPage(info)
-                        page.canvas.drawBitmap(bmp, 0f, 0f, null)
-                        doc.finishPage(page)
-                        bmp.recycle()
-                        if ((idx + 1) % 10 == 0 || idx + 1 == fetchers.size) {
-                            withContext(Dispatchers.Main) { task.done = idx + 1 }
+                    writeJpegPagesToPdf(pageFiles, tmpFile) { assembled ->
+                        if (assembled % 10 == 0 || assembled == fetchers.size) {
+                            withContext(Dispatchers.Main) { task.done = assembled }
                             DownloadService.update(appCtx)
                         }
                     }
-                    tmpFile.outputStream().buffered().use { doc.writeTo(it) }
-                } finally {
-                    doc.close()
+                } catch (t: Throwable) {
+                    tmpFile.delete()
+                    throw t
                 }
                 if (tmpFile.length() == 0L) {
                     tmpFile.delete()
@@ -713,7 +706,8 @@ object DownloadManager {
                 stage.deleteRecursively()
                 withContext(Dispatchers.Main) { task.state = State.DONE }
                 saveTasks()
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
                 // Staged pages stay on disk: tapping 继续 resumes from them.
                 withContext(Dispatchers.Main) {
                     task.error = e.message ?: e.javaClass.simpleName
@@ -726,6 +720,172 @@ object DownloadManager {
                 } else DownloadService.update(appCtx)
             }
         }
+    }
+
+    /** Stream staged JPEG files straight into a PDF 1.4 file via /DCTDecode
+     *  without decoding bitmaps or buffering pages in native RAM. Keeps
+     *  memory constant (< 2 MB even for 1000+ page series) and avoids
+     *  Skia PdfDocument's 10-30x Flate re-compression bloat. */
+    private suspend fun writeJpegPagesToPdf(
+        pageFiles: List<File>,
+        outFile: File,
+        onProgress: suspend (Int) -> Unit,
+    ) {
+        val pageCount = pageFiles.size
+        val totalObjs = 2 + pageCount * 3
+        val offsets = LongArray(totalObjs + 1)
+        var pos = 0L
+
+        java.io.BufferedOutputStream(java.io.FileOutputStream(outFile), 64 * 1024).use { out ->
+            fun writeBytes(b: ByteArray, len: Int = b.size) {
+                out.write(b, 0, len)
+                pos += len
+            }
+            fun writeAscii(s: String) {
+                val b = s.toByteArray(Charsets.US_ASCII)
+                writeBytes(b)
+            }
+
+            // PDF 1.4 header + binary marker
+            writeAscii("%PDF-1.4\n")
+            writeBytes(byteArrayOf(0x25, 0xE2.toByte(), 0xE3.toByte(), 0xCF.toByte(), 0xD3.toByte(), 0x0A))
+
+            // Obj 1: Catalog
+            offsets[1] = pos
+            writeAscii("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+
+            // Obj 2: Pages tree (page objects are 3, 6, 9, ...)
+            offsets[2] = pos
+            val kids = buildString(pageCount * 8) {
+                for (i in 0 until pageCount) {
+                    if (i > 0) append(' ')
+                    append(3 + i * 3).append(" 0 R")
+                }
+            }
+            writeAscii("2 0 obj\n<< /Type /Pages /Kids [$kids] /Count $pageCount >>\nendobj\n")
+
+            val copyBuf = ByteArray(16 * 1024)
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+
+            for (i in 0 until pageCount) {
+                val imgFile = pageFiles[i]
+                val imgLen = imgFile.length()
+                if (!imgFile.isFile || imgLen <= 0L) {
+                    throw IllegalStateException("第 ${i + 1} 页图片缺失或损坏")
+                }
+                bounds.outWidth = 0
+                bounds.outHeight = 0
+                BitmapFactory.decodeFile(imgFile.absolutePath, bounds)
+                val w = bounds.outWidth
+                val h = bounds.outHeight
+                if (w <= 0 || h <= 0) {
+                    throw IllegalStateException("第 ${i + 1} 页图片尺寸读取失败")
+                }
+                val colorSpace = jpegColorSpace(imgFile)
+
+                val pageObj = 3 + i * 3
+                val contentObj = 4 + i * 3
+                val imgObj = 5 + i * 3
+
+                // Page object
+                offsets[pageObj] = pos
+                writeAscii(
+                    "$pageObj 0 obj\n" +
+                        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 $w $h] " +
+                        "/Resources << /XObject << /Im0 $imgObj 0 R >> >> " +
+                        "/Contents $contentObj 0 R >>\nendobj\n"
+                )
+
+                // Content stream: draw image to fill MediaBox
+                val content = "q\n$w 0 0 $h 0 0 cm\n/Im0 Do\nQ\n".toByteArray(Charsets.US_ASCII)
+                offsets[contentObj] = pos
+                writeAscii("$contentObj 0 obj\n<< /Length ${content.size} >>\nstream\n")
+                writeBytes(content)
+                writeAscii("\nendstream\nendobj\n")
+
+                // Image XObject: raw JPEG passthrough (/DCTDecode)
+                offsets[imgObj] = pos
+                writeAscii(
+                    "$imgObj 0 obj\n" +
+                        "<< /Type /XObject /Subtype /Image /Width $w /Height $h " +
+                        "/ColorSpace $colorSpace /BitsPerComponent 8 " +
+                        "/Filter /DCTDecode /Length $imgLen >>\nstream\n"
+                )
+                imgFile.inputStream().use { input ->
+                    var copied = 0L
+                    while (true) {
+                        val n = input.read(copyBuf)
+                        if (n <= 0) break
+                        writeBytes(copyBuf, n)
+                        copied += n
+                    }
+                    if (copied != imgLen) {
+                        throw IllegalStateException("第 ${i + 1} 页写入长度不一致")
+                    }
+                }
+                writeAscii("\nendstream\nendobj\n")
+
+                onProgress(i + 1)
+            }
+
+            // Cross-reference table (strict 20-byte entries)
+            val xrefOffset = pos
+            writeAscii("xref\n0 ${totalObjs + 1}\n")
+            writeAscii("0000000000 65535 f \n")
+            for (obj in 1..totalObjs) {
+                writeAscii(String.format(java.util.Locale.US, "%010d 00000 n \n", offsets[obj]))
+            }
+            writeAscii(
+                "trailer\n<< /Size ${totalObjs + 1} /Root 1 0 R >>\n" +
+                    "startxref\n$xrefOffset\n%%EOF\n"
+            )
+            out.flush()
+        }
+    }
+
+    /** Inspect JPEG SOF marker to distinguish 1-channel grayscale from RGB. */
+    private fun jpegColorSpace(file: File): String {
+        return runCatching {
+            file.inputStream().buffered().use { s ->
+                if (s.read() != 0xFF || s.read() != 0xD8) return@use "/DeviceRGB"
+                while (true) {
+                    var b = s.read()
+                    if (b == -1) break
+                    if (b != 0xFF) continue
+                    do { b = s.read() } while (b == 0xFF)
+                    if (b == -1 || b == 0xD9 || b == 0xDA) break
+                    val lenHi = s.read()
+                    val lenLo = s.read()
+                    if (lenHi == -1 || lenLo == -1) break
+                    val segLen = (lenHi shl 8) or lenLo
+                    if (segLen < 2) break
+                    if (b in 0xC0..0xC3 || b in 0xC5..0xC7 || b in 0xC9..0xCB || b in 0xCD..0xCF) {
+                        // SOF payload: precision(1) + height(2) + width(2) + components(1)
+                        var read = 0
+                        var components = -1
+                        while (read < 6) {
+                            val v = s.read()
+                            if (v == -1) break
+                            if (read == 5) components = v
+                            read++
+                        }
+                        return@use if (components == 1) "/DeviceGray" else "/DeviceRGB"
+                    } else {
+                        var toSkip = (segLen - 2).toLong()
+                        while (toSkip > 0) {
+                            val skipped = s.skip(toSkip)
+                            if (skipped <= 0) {
+                                if (s.read() == -1) break
+                                toSkip--
+                            } else {
+                                toSkip -= skipped
+                            }
+                        }
+                    }
+                }
+                "/DeviceRGB"
+            }
+        }.getOrDefault("/DeviceRGB")
     }
 }
 
