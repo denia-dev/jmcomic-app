@@ -17,18 +17,20 @@ import org.json.JSONObject
 object Lines {
     data class Line(val host: String, val name: String)
 
-    // Built-in snapshot synced 2026-12-22 to the official 5 lines plus
-    // cdnbtd.cc (officially retired but fastest on the user's network,
-    // kept like the CF fallback list keeps it).
+    // Built-in snapshot synced 2026-12-24 to the official 5 lines plus
+    // cdnbtd.cc at the tail (officially retired but fastest on the user's
+    // network, kept like the CF fallback list keeps it).
     val BUILTIN_API = listOf(
-        Line("www.cdnutc.club", "线路1"),
+        Line("www.cdnbtd.net", "线路1"),
         Line("www.cdnutc.cc", "线路2"),
         Line("www.cdngwc.net", "线路3"),
         Line("www.cdngwc.club", "线路4"),
-        Line("www.cdnutc.me", "线路5"),
+        Line("www.cdnbtd.me", "线路5"),
         Line("www.cdnbtd.cc", "线路6"),
     )
     val BUILTIN_IMG = listOf(
+        "cdn-msp.jmdanjonproxy.vip", "cdn-msp2.jmdanjonproxy.vip",
+        "cdn-msp.jmdanjonproxy.xyz", "cdn-msp12.jmdanjonproxy.xyz",
         "cdn-msp2.jmapiproxy1.cc", "cdn-msp3.jmapiproxy1.cc", "cdn-msp3.jmapiproxy3.cc",
         "cdn-msp.jmapiproxy1.cc", "cdn-msp.jmapiproxy2.cc", "cdn-msp2.jmapiproxy2.cc",
         "cdn-msp3.jmapiproxy2.cc", "cdn-msp.jmapinodeudzn.net", "cdn-msp3.jmapinodeudzn.net",
@@ -74,7 +76,13 @@ object Lines {
         try {
             val arr = JSONArray(p.getString("imgPool", "[]") ?: "[]")
             val hosts = (0 until arr.length()).map { arr.optString(it) }.filter { it.isNotEmpty() }
-            if (hosts.isNotEmpty()) imgPool = hosts
+            if (hosts.isNotEmpty()) {
+                // Merge-only, new built-in hosts first: a persisted pool
+                // from an older build must pick up newly synced hosts
+                // without waiting for a successful refresh.
+                val missing = BUILTIN_IMG.filter { !hosts.contains(it) }
+                imgPool = missing + hosts
+            }
         } catch (e: Exception) {}
         apiManual = p.getString("apiManual", "") ?: ""
         imgManual = p.getString("imgManual", "") ?: ""
@@ -147,6 +155,7 @@ object Lines {
     suspend fun refresh(force: Boolean): Boolean {
         if (!force && System.currentTimeMillis() - lastRefresh < 6 * 3600 * 1000L) return false
         var changed = false
+        var officialOk = false
         for (url in DOMAIN_FILE_URLS) {
             try {
                 val text = String(JmApi.fetchBytes(url), Charsets.UTF_8)
@@ -154,26 +163,40 @@ object Lines {
                 if (!lines.isNullOrEmpty()) {
                     apiPool = lines.map { Line(it.first, it.second) }
                     changed = true
+                    officialOk = true
                     break
                 }
             } catch (e: Exception) { /* try the next mirror */ }
         }
+        var fallbackOk = false
         try {
             val obj = JSONObject(String(JmApi.fetchBytes(FALLBACK_LIST_URL), Charsets.UTF_8))
+            fallbackOk = true
             val apiArr = obj.optJSONArray("api") ?: obj.optJSONArray("api_hosts")
             if (apiArr != null) {
                 val extra = (0 until apiArr.length()).map { apiArr.optString(it) }
                     .filter { it.isNotEmpty() && apiPool.none { l -> l.host == it } }
-                if (extra.isNotEmpty()) { apiPool = apiPool + extra.map { Line(it, it) }; changed = true }
+                if (extra.isNotEmpty()) {
+                    // Official file already replaced the pool: extras are
+                    // retired lines, keep them at the tail. Without it the
+                    // extras are the newest known lines, try them first.
+                    apiPool = if (officialOk) apiPool + extra.map { Line(it, it) }
+                              else extra.map { Line(it, it) } + apiPool
+                    changed = true
+                }
             }
             val imgArr = obj.optJSONArray("img") ?: obj.optJSONArray("img_hosts")
             if (imgArr != null) {
                 val extra = (0 until imgArr.length()).map { imgArr.optString(it) }
                     .filter { it.isNotEmpty() && !imgPool.contains(it) }
-                if (extra.isNotEmpty()) { imgPool = imgPool + extra; changed = true }
+                // Fallback image hosts go first — appended at the tail
+                // they were never reached behind dead built-in hosts.
+                if (extra.isNotEmpty()) { imgPool = extra + imgPool; changed = true }
             }
         } catch (e: Exception) {}
-        lastRefresh = System.currentTimeMillis()
+        // Only a successful refresh starts the 6h throttle; a failed one
+        // retries on the next launch instead of locking in a stale pool.
+        if (officialOk || fallbackOk) lastRefresh = System.currentTimeMillis()
         persist()
         if (imgManual.isEmpty()) JmApi.imgHost = currentImgHost()
         return changed

@@ -666,6 +666,7 @@ fun DetailScreen(dest: DetailDest, router: Router, account: AccountStore, librar
     var error by remember { mutableStateOf<String?>(null) }
     var fav by remember { mutableStateOf(library.isFavorite(dest.id)) }
     var tagsExpanded by remember { mutableStateOf(false) }
+    var idCopied by remember { mutableStateOf(false) }
     var toast by remember { mutableStateOf<String?>(null) }
     var showFolderPick by remember { mutableStateOf(false) }
     var pickFolders by remember { mutableStateOf<List<JmApi.Folder>>(listOf(JmApi.Folder("0", "默认收藏"))) }
@@ -706,45 +707,60 @@ fun DetailScreen(dest: DetailDest, router: Router, account: AccountStore, librar
                 val t = d.optJSONArray("tags"); if (t != null) for (i in 0 until t.length()) tags.add(t.optString(i))
                 val chapters = parseSeries(d, dest.id)
                 val albumModel = JmApi.Album(dest.id, name, authors.joinToString(" / "), tags, d.optString("total_views"), d.optString("likes"))
-                Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
-                    Row {
-                        CoverImage(dest.id, Modifier.width(120.dp))
-                        Spacer(Modifier.width(14.dp))
-                        Column {
-                            Text(name, fontSize = 17.sp, fontWeight = FontWeight.Bold)
-                            Spacer(Modifier.height(6.dp))
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text("ID ${dest.id}", fontSize = 12.sp, color = Pink,
-                                    modifier = Modifier.clickable {
-                                        clipboard.setText(AnnotatedString(dest.id))
-                                        toast = "已复制 ID ${dest.id}"
-                                    })
-                                Text(" · 浏览 ${d.optString("total_views")} · 点赞 ${d.optString("likes")}", fontSize = 12.sp,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
-                            Text("章节 ${chapters.size}", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
+                Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+                    // Header follows iOS: blurred cover backdrop, centered
+                    // cover, then title/author/meta full-width below so long
+                    // numbers never squeeze into a side column.
+                    Box(Modifier.fillMaxWidth().height(250.dp).background(Color.Black),
+                        contentAlignment = Alignment.Center) {
+                        CoverImage(dest.id, Modifier.fillMaxSize(), backdrop = true)
+                        CoverImage(dest.id, Modifier.width(150.dp))
                     }
+                    Column(Modifier.padding(horizontal = 16.dp)) {
+                    Spacer(Modifier.height(12.dp))
+                    Text(name, fontSize = 19.sp, fontWeight = FontWeight.Bold)
                     if (authors.isNotEmpty()) {
-                        Spacer(Modifier.height(12.dp))
-                        Text("作者", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        Row(Modifier.padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Spacer(Modifier.height(8.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("作者", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             authors.forEach { au ->
-                                Surface(shape = RoundedCornerShape(50), color = MaterialTheme.colorScheme.surface,
-                                    border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                Surface(shape = RoundedCornerShape(50), color = Pink.copy(alpha = 0.12f),
                                     modifier = Modifier.combinedClickable(
                                         onClick = { router.push(AuthorDest(au)) },
                                         onLongClick = { BlockTags.addAuthor(au); toast = "已屏蔽作者「$au」，列表里将不再显示" })) {
-                                    Text(au, fontSize = 13.sp, color = Pink, modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
+                                    Text(au, fontSize = 13.sp, color = Pink, fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp))
                                 }
                             }
                         }
                     }
+                    Spacer(Modifier.height(6.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(if (idCopied) "ID ${dest.id} ✓ 已复制" else "ID ${dest.id} ⧉",
+                            fontSize = 12.sp, color = Pink,
+                            modifier = Modifier.clickable {
+                                clipboard.setText(AnnotatedString(dest.id))
+                                idCopied = true
+                                scope.launch { delay(1500); idCopied = false }
+                            })
+                        val meta = buildList {
+                            if (d.optString("total_views").isNotEmpty()) add("浏览 ${d.optString("total_views")}")
+                            if (d.optString("likes").isNotEmpty()) add("点赞 ${d.optString("likes")}")
+                            if (chapters.isEmpty()) {
+                                val pages = d.optInt("total_photos")
+                                if (pages > 0) add("共 $pages 页")
+                            } else add("共 ${chapters.size} 话")
+                        }.joinToString(" · ")
+                        if (meta.isNotEmpty()) Text(" · $meta", fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                     if (tags.isNotEmpty()) {
                         Spacer(Modifier.height(12.dp))
-                        Text("标签", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         val shown = if (tagsExpanded) tags else tags.take(8)
-                        FlowRowTags(shown) { tag -> BlockTags.add(tag); toast = "已屏蔽标签「$tag」，列表里将不再显示" }
+                        FlowRowTags(shown,
+                            onClick = { tag -> router.push(TagDest(tag)) },
+                            onLongPress = { tag -> BlockTags.add(tag); toast = "已屏蔽标签「$tag」，列表里将不再显示" })
                         if (tags.size > 8) {
                             TextButton(onClick = { tagsExpanded = !tagsExpanded }) {
                                 Text(if (tagsExpanded) "收起" else "展开全部 ${tags.size} 个", color = Pink, fontSize = 12.sp)
@@ -752,10 +768,14 @@ fun DetailScreen(dest: DetailDest, router: Router, account: AccountStore, librar
                         }
                     }
                     Spacer(Modifier.height(16.dp))
+                    Button(onClick = { if (chapters.isNotEmpty()) router.push(ReaderDest(chapters.first().first, name, dest.id)) },
+                        modifier = Modifier.fillMaxWidth().height(50.dp),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = Pink)) {
+                        Text("开始阅读", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                    }
+                    Spacer(Modifier.height(10.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Button(onClick = { if (chapters.isNotEmpty()) router.push(ReaderDest(chapters.first().first, name, dest.id)) },
-                            shape = RoundedCornerShape(14.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = Pink)) { Text("开始阅读", color = Color.White) }
                         OutlinedButton(onClick = {
                             if (fav && account.isLoggedIn) {
                                 scope.launch {
@@ -798,16 +818,16 @@ fun DetailScreen(dest: DetailDest, router: Router, account: AccountStore, librar
                                 library.addFavorite(albumModel); fav = true
                                 toast = "已收藏"
                             }
-                        }, shape = RoundedCornerShape(14.dp)) { Text(if (fav) "已收藏" else "收藏", color = Pink) }
+                        }, modifier = Modifier.weight(1f), shape = RoundedCornerShape(14.dp)) { Text(if (fav) "已收藏" else "收藏", color = Pink) }
                         OutlinedButton(onClick = {
                             toast = when (DownloadManager.enqueue(context, albumModel)) {
                                 "done" -> "已下载，去下载页打开"
                                 "running" -> "下载中，去下载页看进度"
                                 else -> "已加入下载，去下载页看进度"
                             }
-                        },
+                        }, modifier = Modifier.weight(1f),
                             shape = RoundedCornerShape(14.dp)) {
-                            Text("下载", color = Pink)
+                            Text("下载全本", color = Pink)
                         }
                     }
                     toast?.let { Text(it, color = Pink, fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp)) }
@@ -888,6 +908,8 @@ fun DetailScreen(dest: DetailDest, router: Router, account: AccountStore, librar
                         Text(description, fontSize = 13.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
+                    Spacer(Modifier.height(24.dp))
+                    }
                 }
             }
         }
@@ -896,7 +918,7 @@ fun DetailScreen(dest: DetailDest, router: Router, account: AccountStore, librar
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun FlowRowTags(tags: List<String>, onLongPress: (String) -> Unit = {}) {
+private fun FlowRowTags(tags: List<String>, onClick: (String) -> Unit = {}, onLongPress: (String) -> Unit = {}) {
     var x = 0f
     Column {
         var row = mutableListOf<String>()
@@ -908,12 +930,21 @@ private fun FlowRowTags(tags: List<String>, onLongPress: (String) -> Unit = {}) 
                 r.forEach { tag ->
                     Surface(shape = RoundedCornerShape(50), color = MaterialTheme.colorScheme.surface,
                         border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                        modifier = Modifier.combinedClickable(onClick = {}, onLongClick = { onLongPress(tag) })) {
+                        modifier = Modifier.combinedClickable(onClick = { onClick(tag) }, onLongClick = { onLongPress(tag) })) {
                         Text(tag, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp))
                     }
                 }
             }
         }
+    }
+}
+
+// ---------------- Tag works ----------------
+@Composable
+fun TagScreen(dest: TagDest, router: Router) {
+    Column(Modifier.fillMaxSize()) {
+        TopBar(title = dest.name) { router.pop() }
+        PagedGrid(loader = { p -> JmApi.search(dest.name, p).second }, router = router, key = "tag-${dest.name}")
     }
 }
 
@@ -972,11 +1003,8 @@ fun DownloadsScreen(router: Router) {
                         Column(Modifier.weight(1f)) {
                             Text(t.title, fontSize = 14.sp, maxLines = 1)
                             if (t.source == "wnacg") Text("紳士漫畫", fontSize = 11.sp, color = Pink)
-                            Text(when (t.state) {
-                                DownloadManager.State.RUNNING -> "下载中 ${t.done}/${t.total} 页"
-                                DownloadManager.State.DONE -> "已完成（也在系统下载/JMReader 里）"
-                                DownloadManager.State.FAILED -> "失败" + (t.error?.let { "：$it" } ?: "")
-                            }, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(DownloadManager.statusText(t),
+                                fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             if (t.state == DownloadManager.State.RUNNING && t.total > 0) {
                                 LinearProgressIndicator(
                                     progress = { (t.done.toFloat() / t.total).coerceIn(0f, 1f) },
@@ -984,9 +1012,11 @@ fun DownloadsScreen(router: Router) {
                                     modifier = Modifier.fillMaxWidth().padding(top = 4.dp))
                             }
                         }
-                        if (t.state == DownloadManager.State.FAILED) {
+                        if (t.state == DownloadManager.State.FAILED ||
+                            t.state == DownloadManager.State.PAUSED) {
                             TextButton(onClick = { DownloadManager.retry(context, t) }) {
-                                Text("重试", color = Pink)
+                                Text(if (t.state == DownloadManager.State.PAUSED) "继续" else "重试",
+                                    color = Pink)
                             }
                         }
                     }

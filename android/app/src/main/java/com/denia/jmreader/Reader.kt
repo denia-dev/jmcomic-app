@@ -22,6 +22,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -82,6 +84,56 @@ private fun Context.findActivity(): Activity? = when (this) {
     else -> null
 }
 
+/** In-reader brightness: drives this window only (system setting
+ * untouched), restored to the previous window value on exit. The
+ * chosen level persists in Settings and is re-applied next entry;
+ * never set (-1) leaves the window following the system. */
+@Composable
+fun ReaderBrightnessEffect() {
+    val context = LocalContext.current
+    DisposableEffect(Unit) {
+        val window = context.findActivity()?.window
+        val original = window?.attributes?.screenBrightness ?: -1f
+        if (Settings.readerBrightness >= 0f && window != null) {
+            window.attributes = window.attributes.apply {
+                screenBrightness = Settings.readerBrightness
+            }
+        }
+        onDispose {
+            window?.let {
+                it.attributes = it.attributes.apply { screenBrightness = original }
+            }
+        }
+    }
+}
+
+@Composable
+fun ReaderBrightnessRow() {
+    val context = LocalContext.current
+    var level by remember {
+        mutableFloatStateOf(Settings.readerBrightness.takeIf { it >= 0f } ?: 0.7f)
+    }
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text("亮度", color = Color.White, fontSize = 12.sp)
+        Slider(
+            value = level,
+            onValueChange = { v ->
+                level = v
+                Settings.updateReaderBrightness(v)
+                context.findActivity()?.window?.let { w ->
+                    w.attributes = w.attributes.apply { screenBrightness = v }
+                }
+            },
+            valueRange = 0.05f..1f,
+            colors = SliderDefaults.colors(thumbColor = Pink, activeTrackColor = Pink),
+            modifier = Modifier.weight(1f)
+        )
+    }
+}
+
 private fun LazyListState.isAtEnd(): Boolean {
     val info = layoutInfo
     val last = info.visibleItemsInfo.lastOrNull() ?: return false
@@ -132,6 +184,7 @@ fun ReaderScreen(dest: ReaderDest, router: Router) {
         }
     }
     BackHandler(enabled = !chromeVisible) { chromeVisible = true }
+    ReaderBrightnessEffect()
 
     // Pull-to-next-chapter transition state (scroll mode), mirroring iOS
     // build 75/76: the next chapter's first page rises with the pull,
@@ -300,26 +353,46 @@ fun ReaderScreen(dest: ReaderDest, router: Router) {
 
             // Content (full-bleed; the chrome floats over it).
             if (mode == "page" && files.isNotEmpty()) {
-                val idx = pageIdx.coerceIn(0, files.size - 1)
+                // Horizontal swipe paging (issue #10); side tap zones
+                // still step a page, center tap toggles chrome. RTL
+                // flips the pager direction like iOS displayIndex.
+                // key(): chapter stepping must rebuild the pager at
+                // page 0, not keep the previous chapter's page.
+                key(chapterId) {
+                val pagerState = rememberPagerState(
+                    initialPage = pageIdx.coerceIn(0, files.size - 1),
+                    pageCount = { files.size }
+                )
+                LaunchedEffect(pagerState.currentPage) {
+                    if (pagerState.currentPage != pageIdx) pageIdx = pagerState.currentPage
+                }
+                fun stepPage(delta: Int) {
+                    val target = (pagerState.currentPage + delta)
+                        .coerceIn(0, maxOf(0, files.size - 1))
+                    scope.launch { pagerState.animateScrollToPage(target) }
+                }
                 Box(Modifier.fillMaxSize()) {
-                    ReaderPage(chapterId, files[idx])
+                    HorizontalPager(
+                        state = pagerState,
+                        reverseLayout = rtl,
+                        modifier = Modifier.fillMaxSize()
+                    ) { p ->
+                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            ReaderPage(chapterId, files[p])
+                        }
+                    }
                     Row(Modifier.fillMaxSize()) {
                         Box(Modifier.weight(0.3f).fillMaxHeight().pointerInput(chapterId) {
-                            detectTapGestures {
-                                pageIdx = (if (rtl) pageIdx + 1 else pageIdx - 1)
-                                    .coerceIn(0, maxOf(0, files.size - 1))
-                            }
+                            detectTapGestures { stepPage(if (rtl) 1 else -1) }
                         })
                         Box(Modifier.weight(0.4f).fillMaxHeight().pointerInput(chapterId) {
                             detectTapGestures { chromeVisible = !chromeVisible }
                         })
                         Box(Modifier.weight(0.3f).fillMaxHeight().pointerInput(chapterId) {
-                            detectTapGestures {
-                                pageIdx = (if (rtl) pageIdx - 1 else pageIdx + 1)
-                                    .coerceIn(0, maxOf(0, files.size - 1))
-                            }
+                            detectTapGestures { stepPage(if (rtl) -1 else 1) }
                         })
                     }
+                }
                 }
             } else {
                 Box(
@@ -399,6 +472,7 @@ fun ReaderScreen(dest: ReaderDest, router: Router) {
                             }
                         }
                     }
+                    ReaderBrightnessRow()
                 }
             }
 

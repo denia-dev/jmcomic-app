@@ -73,6 +73,32 @@ fun SettingsScreen(router: Router, account: AccountStore) {
                 }
             }
             Spacer(Modifier.height(10.dp))
+            IosCard(radius = 16.dp, modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp)) {
+                    Text("阅读模式", fontSize = 16.sp)
+                    Text("在线与下载阅读通用", fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Spacer(Modifier.height(10.dp))
+                    val readerModes = listOf("scroll" to "上下滚动", "page" to "左右翻页")
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        readerModes.forEach { (value, label) ->
+                            val sel = Settings.readerMode == value
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = if (sel) Pink else MaterialTheme.colorScheme.surface,
+                                border = if (sel) null else androidx.compose.foundation.BorderStroke(
+                                    1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                modifier = Modifier.clickable { Settings.updateReaderMode(value) }
+                            ) {
+                                Text(label, fontSize = 13.sp,
+                                    color = if (sel) Color.White else MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp))
+                            }
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.height(10.dp))
             IosCard(radius = 16.dp, onClick = { router.push(LinesDest) }, modifier = Modifier.fillMaxWidth()) {
                 Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text("线路设置", fontSize = 16.sp)

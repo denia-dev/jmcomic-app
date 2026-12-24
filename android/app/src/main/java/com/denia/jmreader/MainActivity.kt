@@ -49,6 +49,8 @@ class MainActivity : ComponentActivity() {
         // Immersive top: transparent status bar, the wallpaper gradient runs
         // edge to edge; content keeps its own status-bar inset padding.
         enableEdgeToEdge()
+        // Restore unfinished downloads (paused) from the persisted record.
+        DownloadManager.init(this)
         if (savedInstanceState == null && intent?.action == android.content.Intent.ACTION_VIEW) {
             pdfUri = intent.data
         }
@@ -154,6 +156,7 @@ fun JmApp(externalPdf: android.net.Uri? = null, onExternalPdfDone: () -> Unit = 
                         is CommentsDest -> CommentsScreen(top, router, account)
                         is ReaderDest -> ReaderScreen(top, router)
                         is AuthorDest -> AuthorScreen(top, router)
+                        is TagDest -> TagScreen(top, router)
                         is CategoryDest -> CategoryPage(top, router)
                         is LocalComicDest -> LocalReaderHost(top, router)
                         is LocalNovelDest -> LocalReaderHost(top, router)

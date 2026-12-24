@@ -3,6 +3,7 @@ package com.denia.jmreader
 import android.content.Context
 import android.content.SharedPreferences
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -623,6 +624,9 @@ object Settings {
         private set
     var readerRtl by mutableStateOf(false)
         private set
+    // In-reader window brightness, 0.05..1; -1 = never set, follow system.
+    var readerBrightness by mutableFloatStateOf(-1f)
+        private set
     var recommendForYou by mutableStateOf(false)
         private set
     var novelMode by mutableStateOf("scroll") // "scroll" | "paged"
@@ -643,6 +647,7 @@ object Settings {
         autoCheckIn = p.getBoolean("autoCheckIn", true)
         readerMode = p.getString("readerMode", "scroll") ?: "scroll"
         readerRtl = p.getBoolean("readerRtl", false)
+        readerBrightness = p.getFloat("readerBrightness", -1f)
         recommendForYou = p.getBoolean("recommendForYou", false)
         novelMode = p.getString("novelMode", "scroll") ?: "scroll"
         novelFontSize = p.getInt("novelFontSize", 17)
@@ -657,6 +662,7 @@ object Settings {
     fun updateNovelFontSize(v: Int) { novelFontSize = v; prefs?.edit()?.putInt("novelFontSize", v)?.apply() }
     fun updateReaderMode(v: String) { readerMode = v; prefs?.edit()?.putString("readerMode", v)?.apply() }
     fun updateReaderRtl(v: Boolean) { readerRtl = v; prefs?.edit()?.putBoolean("readerRtl", v)?.apply() }
+    fun updateReaderBrightness(v: Float) { readerBrightness = v; prefs?.edit()?.putFloat("readerBrightness", v)?.apply() }
     fun updateFavSortNewest(v: Boolean) { favSortNewest = v; prefs?.edit()?.putBoolean("favSortNewest", v)?.apply() }
     fun updateHomeSource(v: String) { homeSource = v; prefs?.edit()?.putString("homeSource", v)?.apply() }
     fun updateThemeMode(v: String) { themeMode = v; prefs?.edit()?.putString("themeMode", v)?.apply() }

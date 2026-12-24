@@ -17,17 +17,25 @@ struct LocalPdfView: View {
     @State private var jumpTarget: Int?
     @State private var sliderEditing = false
     @State private var sliderEditEndedAt = Date.distantPast
+    @AppStorage("reader.mode") private var readerMode = "scroll"   // scroll | page
+    @AppStorage("reader.brightness") private var readerBrightness = 1.0
+    private var paged: Bool { readerMode == "page" }
 
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
             PdfKitView(url: url,
+                       paged: paged,
                        currentPage: $currentPage,
                        pageCount: $pageCount,
                        jumpTarget: $jumpTarget) {
                 withAnimation(.easeInOut(duration: 0.2)) { showChrome.toggle() }
             }
             .ignoresSafeArea()
+            if readerBrightness < 1 {
+                Color.black.opacity((1 - readerBrightness) * 0.85)
+                    .ignoresSafeArea().allowsHitTesting(false)
+            }
             if showChrome { chromeOverlay }
         }
         .toolbar(.hidden, for: .navigationBar)
@@ -53,6 +61,15 @@ struct LocalPdfView: View {
                     .padding(.horizontal, 10).padding(.vertical, 6)
                     .glassSurface(RoundedRectangle(cornerRadius: 10))
                 Spacer()
+                Menu {
+                    Button(paged ? "上下卷轴" : "✓ 上下卷轴") { readerMode = "scroll" }
+                    Button(paged ? "✓ 横向翻页" : "横向翻页") { readerMode = "page" }
+                } label: {
+                    Image(systemName: "rectangle.split.2x1")
+                        .font(.subheadline)
+                        .padding(9)
+                        .glassSurface(Circle(), interactive: true)
+                }
                 Text(pageCount == 0 ? "" : "\(currentPage + 1) / \(pageCount)")
                     .font(.caption)
                     .padding(.horizontal, 10).padding(.vertical, 6)
@@ -61,6 +78,19 @@ struct LocalPdfView: View {
             .foregroundColor(.white)
             .padding(.horizontal, 12)
             Spacer()
+            HStack(spacing: 10) {
+                Image(systemName: "sun.min").font(.footnote)
+                Slider(value: $readerBrightness, in: 0.15...1) { editing in
+                    sliderEditing = editing
+                    if !editing { sliderEditEndedAt = Date() }
+                }
+                .tint(accentPink)
+                Image(systemName: "sun.max").font(.footnote)
+            }
+            .foregroundColor(.white)
+            .padding(.horizontal, 16).padding(.vertical, 6)
+            .glassSurface(RoundedRectangle(cornerRadius: 30))
+            .padding(.horizontal, 10).padding(.bottom, 8)
             if pageCount > 0 {
                 HStack(spacing: 10) {
                     Text("\(currentPage + 1) / \(pageCount)")
@@ -88,6 +118,7 @@ struct LocalPdfView: View {
 
 private struct PdfKitView: UIViewRepresentable {
     let url: URL
+    var paged: Bool
     @Binding var currentPage: Int
     @Binding var pageCount: Int
     @Binding var jumpTarget: Int?
@@ -98,8 +129,9 @@ private struct PdfKitView: UIViewRepresentable {
     func makeUIView(context: Context) -> PDFView {
         let view = PDFView()
         view.autoScales = true
-        view.displayMode = .singlePageContinuous
-        view.displayDirection = .vertical
+        view.displayMode = paged ? .singlePage : .singlePageContinuous
+        view.displayDirection = paged ? .horizontal : .vertical
+        context.coordinator.lastPaged = paged
         view.backgroundColor = .black
         view.document = PDFDocument(url: url)
         let count = view.document?.pageCount ?? 0
@@ -122,6 +154,13 @@ private struct PdfKitView: UIViewRepresentable {
 
     func updateUIView(_ uiView: PDFView, context: Context) {
         context.coordinator.parent = self
+        if context.coordinator.lastPaged != paged {
+            context.coordinator.lastPaged = paged
+            let page = uiView.currentPage
+            uiView.displayMode = paged ? .singlePage : .singlePageContinuous
+            uiView.displayDirection = paged ? .horizontal : .vertical
+            if let page { uiView.go(to: page) }
+        }
         if let target = jumpTarget,
            let document = uiView.document,
            target >= 0, target < document.pageCount,
@@ -137,6 +176,7 @@ private struct PdfKitView: UIViewRepresentable {
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         var parent: PdfKitView
+        var lastPaged = false
 
         init(parent: PdfKitView) { self.parent = parent }
 

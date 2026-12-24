@@ -53,6 +53,9 @@ struct ReaderView: View {
     @State private var preloadTask: Task<Void, Never>?
     @AppStorage("reader.mode") private var readerMode = "scroll"   // scroll | page
     @AppStorage("reader.rtl") private var readerRTL = false
+    /// In-reader brightness (0.15...1): a black overlay dims the page
+    /// only, system brightness untouched.
+    @AppStorage("reader.brightness") private var readerBrightness = 1.0
 
     private var paged: Bool { readerMode == "page" }
 
@@ -65,6 +68,10 @@ struct ReaderView: View {
         ZStack {
             Color.black.ignoresSafeArea()
             content
+            if readerBrightness < 1 {
+                Color.black.opacity((1 - readerBrightness) * 0.85)
+                    .ignoresSafeArea().allowsHitTesting(false)
+            }
             if showChrome { chromeOverlay }
             if pullOver > 0 || coverFull { pullOverlay }
             if loading { ProgressView().tint(.white) }
@@ -261,6 +268,19 @@ struct ReaderView: View {
             .foregroundColor(.white)
             .padding(.horizontal, 12)
             Spacer()
+            HStack(spacing: 10) {
+                Image(systemName: "sun.min").font(.footnote)
+                Slider(value: $readerBrightness, in: 0.15...1) { editing in
+                    sliderEditing = editing
+                    if !editing { sliderEditEndedAt = Date() }
+                }
+                .tint(accentPink)
+                Image(systemName: "sun.max").font(.footnote)
+            }
+            .foregroundColor(.white)
+            .padding(.horizontal, 16).padding(.vertical, 6)
+            .glassSurface(RoundedRectangle(cornerRadius: 30))
+            .padding(.horizontal, 10).padding(.bottom, 8)
             // Single slim row, about as tall as the round chrome buttons:
             // prev / page count / slider / next (user-approved mock, 2026-11-03).
             HStack(spacing: 10) {

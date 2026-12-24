@@ -18,15 +18,21 @@ struct APILine: Codable, Equatable {
 final class LineStore {
     static let shared = LineStore()
 
+    // Synced 2026-12-24 to the official 5 lines, cdnbtd.cc kept at the tail.
     static let builtinAPI: [APILine] = [
-        APILine(host: "www.cdnhjk.net", name: "线路1"),
+        APILine(host: "www.cdnbtd.net", name: "线路1"),
         APILine(host: "www.cdnutc.cc", name: "线路2"),
         APILine(host: "www.cdngwc.net", name: "线路3"),
         APILine(host: "www.cdngwc.club", name: "线路4"),
-        APILine(host: "www.cdnutc.me", name: "线路5"),
+        APILine(host: "www.cdnbtd.me", name: "线路5"),
+        APILine(host: "www.cdnbtd.cc", name: "线路6"),
     ]
 
     static let builtinIMG: [String] = [
+        "cdn-msp.jmdanjonproxy.vip",
+        "cdn-msp2.jmdanjonproxy.vip",
+        "cdn-msp.jmdanjonproxy.xyz",
+        "cdn-msp12.jmdanjonproxy.xyz",
         "cdn-msp2.jmapiproxy1.cc",
         "cdn-msp3.jmapiproxy1.cc",
         "cdn-msp3.jmapiproxy3.cc",
@@ -64,12 +70,15 @@ final class LineStore {
     private init() {
         if let data = d.data(forKey: K.apiPool),
            let saved = try? JSONDecoder().decode([APILine].self, from: data), !saved.isEmpty {
-            apiPool = saved
+            // Merge-only: pick up newly synced built-in lines.
+            let missing = Self.builtinAPI.filter { b in !saved.contains(where: { $0.host == b.host }) }
+            apiPool = saved + missing
         } else {
             apiPool = Self.builtinAPI
         }
         if let saved = d.stringArray(forKey: K.imgPool), !saved.isEmpty {
-            imgPool = saved
+            let missing = Self.builtinIMG.filter { !saved.contains($0) }
+            imgPool = missing + saved
         } else {
             imgPool = Self.builtinIMG
         }
@@ -115,9 +124,11 @@ final class LineStore {
 
         var extraAPI: [APILine] = []
         var extraIMG: [String] = []
+        var fallbackOk = false
         if let url = URL(string: Self.fallbackListURL),
            let (data, _) = try? await session.data(from: url),
            let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+            fallbackOk = true
             if let arr = obj["api"] as? [String] {
                 extraAPI = arr.map { APILine(host: $0, name: "") }
             }
@@ -133,21 +144,22 @@ final class LineStore {
             apiPool = merged
             if let data = try? JSONEncoder().encode(merged) { d.set(data, forKey: K.apiPool) }
         } else if !extraAPI.isEmpty {
-            var merged = apiPool
-            for line in extraAPI where !merged.contains(where: { $0.host == line.host }) {
-                merged.append(line)
-            }
-            apiPool = merged
-            if let data = try? JSONEncoder().encode(merged) { d.set(data, forKey: K.apiPool) }
+            // No official file: fallback extras are the newest known
+            // lines, try them first.
+            let fresh = extraAPI.filter { line in !apiPool.contains(where: { $0.host == line.host }) }
+            apiPool = fresh + apiPool
+            if let data = try? JSONEncoder().encode(apiPool) { d.set(data, forKey: K.apiPool) }
         }
         if !extraIMG.isEmpty {
-            var merged = imgPool
-            for h in extraIMG where !merged.contains(h) { merged.append(h) }
-            imgPool = merged
-            d.set(merged, forKey: K.imgPool)
+            let fresh = extraIMG.filter { !imgPool.contains($0) }
+            imgPool = fresh + imgPool
+            d.set(imgPool, forKey: K.imgPool)
         }
-        lastRefresh = Date()
-        d.set(lastRefresh, forKey: K.lastRefresh)
+        // Only a successful refresh starts the 6h throttle.
+        if newAPI != nil || fallbackOk {
+            lastRefresh = Date()
+            d.set(lastRefresh, forKey: K.lastRefresh)
+        }
         lock.unlock()
     }
 

@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
@@ -32,6 +33,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
@@ -107,8 +110,13 @@ fun PdfViewerScreen(file: File, onBack: () -> Unit) {
     var chromeVisible by remember(file) { mutableStateOf(true) }
     var sliderValue by remember(file) { mutableFloatStateOf(0f) }
     var sliderDragging by remember(file) { mutableStateOf(false) }
-    val currentPage by remember(pageCount) {
-        derivedStateOf { listState.firstVisibleItemIndex.coerceIn(0, maxOf(0, pageCount - 1)) }
+    var mode by remember(file) { mutableStateOf(Settings.readerMode) }
+    val pagerState = rememberPagerState(pageCount = { maxOf(1, pageCount) })
+    val currentPage by remember(pageCount, mode) {
+        derivedStateOf {
+            if (mode == "page") pagerState.currentPage.coerceIn(0, maxOf(0, pageCount - 1))
+            else listState.firstVisibleItemIndex.coerceIn(0, maxOf(0, pageCount - 1))
+        }
     }
 
     // Keep the slider glued to the reading position except while the
@@ -138,6 +146,7 @@ fun PdfViewerScreen(file: File, onBack: () -> Unit) {
         }
     }
     BackHandler(enabled = !chromeVisible) { chromeVisible = true }
+    ReaderBrightnessEffect()
 
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         if (renderer == null) {
@@ -152,7 +161,42 @@ fun PdfViewerScreen(file: File, onBack: () -> Unit) {
         val density = LocalDensity.current
         BoxWithConstraints(Modifier.fillMaxSize()) {
             val targetW = with(density) { maxWidth.toPx() }.toInt().coerceAtLeast(1)
-            LazyColumn(
+            if (mode == "page" && pageCount > 0) {
+                // Horizontal swipe paging for downloaded books
+                // (issue #10); side taps step, center tap toggles.
+                Box(Modifier.fillMaxSize()) {
+                    HorizontalPager(
+                        state = pagerState,
+                        reverseLayout = Settings.readerRtl,
+                        modifier = Modifier.fillMaxSize()
+                    ) { idx ->
+                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            PdfPage(renderer, idx, mutex, targetW)
+                        }
+                    }
+                    Row(Modifier.fillMaxSize()) {
+                        Box(Modifier.weight(0.3f).fillMaxHeight().pointerInput(file) {
+                            detectTapGestures {
+                                val t = (pagerState.currentPage +
+                                    if (Settings.readerRtl) 1 else -1)
+                                    .coerceIn(0, maxOf(0, pageCount - 1))
+                                scope.launch { pagerState.animateScrollToPage(t) }
+                            }
+                        })
+                        Box(Modifier.weight(0.4f).fillMaxHeight().pointerInput(file) {
+                            detectTapGestures { chromeVisible = !chromeVisible }
+                        })
+                        Box(Modifier.weight(0.3f).fillMaxHeight().pointerInput(file) {
+                            detectTapGestures {
+                                val t = (pagerState.currentPage +
+                                    if (Settings.readerRtl) -1 else 1)
+                                    .coerceIn(0, maxOf(0, pageCount - 1))
+                                scope.launch { pagerState.animateScrollToPage(t) }
+                            }
+                        })
+                    }
+                }
+            } else LazyColumn(
                 state = listState,
                 modifier = Modifier.fillMaxSize().pointerInput(file) {
                     detectTapGestures {
@@ -178,12 +222,14 @@ fun PdfViewerScreen(file: File, onBack: () -> Unit) {
             exit = fadeOut() + slideOutVertically { -it },
             modifier = Modifier.align(Alignment.TopCenter)
         ) {
-            Row(
+            Column(
                 Modifier.fillMaxWidth().background(
                     Brush.verticalGradient(
                         listOf(Color.Black.copy(alpha = 0.75f), Color.Transparent))
                 ).windowInsetsPadding(WindowInsets.statusBars)
-                    .padding(horizontal = 6.dp, vertical = 4.dp),
+            ) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 TextButton(onClick = onBack) {
@@ -202,6 +248,26 @@ fun PdfViewerScreen(file: File, onBack: () -> Unit) {
                         modifier = Modifier.padding(end = 10.dp)
                     )
                 }
+            }
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TextButton(onClick = {
+                    val target = currentPage
+                    mode = if (mode == "page") "scroll" else "page"
+                    Settings.updateReaderMode(mode)
+                    scope.launch {
+                        if (mode == "page") pagerState.scrollToPage(target)
+                        else listState.scrollToItem(target)
+                    }
+                }) {
+                    Text(
+                        if (mode == "page") "翻页模式 · 切回滚动" else "滚动模式 · 切到翻页",
+                        color = Pink, fontSize = 12.sp)
+                }
+            }
+            ReaderBrightnessRow()
             }
         }
 
@@ -233,7 +299,10 @@ fun PdfViewerScreen(file: File, onBack: () -> Unit) {
                         sliderDragging = false
                         val target = sliderValue.roundToInt()
                             .coerceIn(0, pageCount - 1)
-                        scope.launch { listState.scrollToItem(target) }
+                        scope.launch {
+                            if (mode == "page") pagerState.animateScrollToPage(target)
+                            else listState.scrollToItem(target)
+                        }
                     },
                     valueRange = 0f..(pageCount - 1).toFloat(),
                     colors = SliderDefaults.colors(

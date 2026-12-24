@@ -32,12 +32,15 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
+import androidx.compose.ui.platform.LocalContext
+import coil.ImageLoader
 import coil.compose.AsyncImage
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -101,6 +104,7 @@ data class CommentsDest(val id: String, val title: String) : Dest
 data class ReaderDest(val chapterId: String, val albumTitle: String, val albumId: String = "",
                       val startPage: Int = 1) : Dest
 data class AuthorDest(val name: String) : Dest
+data class TagDest(val name: String) : Dest
 data class CategoryDest(val slug: String, val name: String) : Dest
 data class LocalComicDest(val bookId: String) : Dest
 data class LocalNovelDest(val bookId: String) : Dest
@@ -124,8 +128,23 @@ class Router {
 }
 
 // ---------- shared bits ----------
+/** Cover loader on the fast-fail image client, so a dead front host
+ *  errors in seconds and CoverImage can walk to the next pool host. */
+private var coverImageLoader: ImageLoader? = null
+
 @Composable
-fun CoverImage(id: String, modifier: Modifier = Modifier) {
+private fun rememberCoverLoader(): ImageLoader {
+    val context = LocalContext.current
+    return remember {
+        coverImageLoader ?: ImageLoader.Builder(context.applicationContext)
+            .okHttpClient(JmApi.imgClient)
+            .build()
+            .also { coverImageLoader = it }
+    }
+}
+
+@Composable
+fun CoverImage(id: String, modifier: Modifier = Modifier, backdrop: Boolean = false) {
     // Walk the image-host pool on failure instead of dying with the front
     // host; the host that answers gets promoted for every later image.
     val hosts = Lines.orderedImgHosts()
@@ -133,13 +152,15 @@ fun CoverImage(id: String, modifier: Modifier = Modifier) {
     val host = hosts.getOrNull(idx) ?: JmApi.imgHost
     AsyncImage(
         model = "https://$host/media/albums/${id}_3x4.jpg",
+        imageLoader = rememberCoverLoader(),
         contentDescription = null,
         contentScale = ContentScale.Crop,
         onSuccess = { Lines.promoteImgHost(host) },
         onError = { if (idx < hosts.size - 1) idx++ },
-        modifier = modifier
-            .aspectRatio(3f / 4f)
-            .clip(RoundedCornerShape(10.dp))
+        // Backdrop mode (detail header): caller sizes it, blurred fill
+        // behind the centered cover, no fixed aspect or corner clip.
+        modifier = if (backdrop) modifier.blur(24.dp)
+            else modifier.aspectRatio(3f / 4f).clip(RoundedCornerShape(10.dp))
     )
 }
 
@@ -174,7 +195,10 @@ fun ErrorText(msg: String, onRetry: (() -> Unit)? = null) {
 
 // ---------- downloads (pages staged to disk first, then streamed into a PDF) ----------
 object DownloadManager {
-    enum class State { RUNNING, DONE, FAILED }
+    enum class State { RUNNING, PAUSED, DONE, FAILED }
+    /** Pipeline stage shown in the task row / notification, so a long
+     *  multi-chapter book never sits at 0/0 or full-bar looking stuck. */
+    enum class Phase { RESOLVING, DOWNLOADING, ASSEMBLING }
     /** One download job. [album] is set for JM jobs, [wnacg] for 紳士 jobs;
      *  [albumId] is the record id — 紳士 ids carry a "wnacg-" prefix so the
      *  two sources can never collide (iOS build 108 semantics). */
@@ -183,12 +207,24 @@ object DownloadManager {
         val wnacg: WnacgComic?,
         val category: String,
         state0: State, done0: Int, total0: Int,
+        // Restored-from-disk identity (process was killed mid-download):
+        // album/wnacg are null then, these carry the record instead.
+        restoredId: String = "",
+        restoredTitle: String = "",
+        restoredSource: String = "",
+        restoredCover: String = "",
     ) {
-        val albumId: String = wnacg?.let { "wnacg-${it.aid}" } ?: album!!.id
-        val title: String = wnacg?.title ?: album!!.name
-        val source: String = if (wnacg != null) "wnacg" else "jm"
-        val cover: String = wnacg?.cover ?: ""
+        val albumId: String = wnacg?.let { "wnacg-${it.aid}" } ?: album?.id ?: restoredId
+        val title: String = wnacg?.title ?: album?.name ?: restoredTitle
+        val source: String = when {
+            wnacg != null -> "wnacg"
+            album != null -> "jm"
+            restoredSource.isNotEmpty() -> restoredSource
+            else -> "jm"
+        }
+        val cover: String = wnacg?.cover ?: restoredCover
         var state by androidx.compose.runtime.mutableStateOf(state0)
+        var phase by androidx.compose.runtime.mutableStateOf(Phase.RESOLVING)
         var done by androidx.compose.runtime.mutableIntStateOf(done0)
         var total by androidx.compose.runtime.mutableIntStateOf(total0)
         var error by androidx.compose.runtime.mutableStateOf<String?>(null)
@@ -196,6 +232,74 @@ object DownloadManager {
     val tasks = mutableStateListOf<Task>()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private const val META_PREFS = "jm.downloadMeta"
+    private const val TASK_PREFS = "jm.downloadTasks"
+    private var appContext: Context? = null
+    private var restored = false
+
+    /** Human status line for the task row and the foreground-service
+     *  notification. done/total always describe the current phase. */
+    fun statusText(t: Task): String = when (t.state) {
+        State.RUNNING -> when (t.phase) {
+            Phase.RESOLVING ->
+                if (t.total > 0) "解析章节 ${t.done}/${t.total}" else "解析中…"
+            Phase.DOWNLOADING -> "下载中 ${t.done}/${t.total} 页"
+            Phase.ASSEMBLING -> "组装 PDF ${t.done}/${t.total} 页"
+        }
+        State.PAUSED ->
+            if (t.done > 0) "已暂停，可继续（已下载 ${t.done} 页）" else "已暂停，可继续"
+        State.DONE -> "已完成（也在系统下载/JMReader 里）"
+        State.FAILED -> "失败" + (t.error?.let { "：$it" } ?: "")
+    }
+
+    /** Call once from MainActivity (and lazily from enqueue): remember the
+     *  app context and restore persisted unfinished tasks as PAUSED, so a
+     *  download interrupted by process death reappears instead of
+     *  vanishing. Staged pages stay on disk; 继续 resumes from them. */
+    fun init(context: Context) {
+        appContext = context.applicationContext
+        if (restored) return
+        restored = true
+        val raw = context.getSharedPreferences(TASK_PREFS, Context.MODE_PRIVATE)
+            .getString("tasks", null) ?: return
+        val arr = runCatching { org.json.JSONArray(raw) }.getOrNull() ?: return
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val id = o.optString("albumId")
+            if (id.isEmpty() || taskFor(id) != null) continue
+            if (isDownloaded(context, id)) continue
+            val stage = File(dir(context), ".staging-$id")
+            val staged = stage.listFiles()?.count { it.isFile && it.length() > 0 } ?: 0
+            val failed = o.optString("state") == State.FAILED.name
+            val task = Task(null, null, o.optString("category"),
+                if (failed) State.FAILED else State.PAUSED, staged, 0,
+                restoredId = id,
+                restoredTitle = o.optString("title"),
+                restoredSource = o.optString("source"),
+                restoredCover = o.optString("cover"))
+            if (failed) task.error = o.optString("error").takeIf { it.isNotEmpty() }
+            tasks.add(task)
+        }
+        saveTasks()
+    }
+
+    /** Persist every unfinished task (DONE rows need no record — the file
+     *  itself is the record). Called on every state transition. */
+    private fun saveTasks() {
+        val ctx = appContext ?: return
+        val arr = org.json.JSONArray()
+        tasks.filter { it.state != State.DONE }.forEach { t ->
+            arr.put(JSONObject()
+                .put("albumId", t.albumId)
+                .put("title", t.title)
+                .put("source", t.source)
+                .put("cover", t.cover)
+                .put("category", t.category)
+                .put("state", t.state.name)
+                .put("error", t.error ?: ""))
+        }
+        ctx.getSharedPreferences(TASK_PREFS, Context.MODE_PRIVATE)
+            .edit().putString("tasks", arr.toString()).apply()
+    }
 
     private fun meta(context: Context): SharedPreferences =
         context.getSharedPreferences(META_PREFS, Context.MODE_PRIVATE)
@@ -337,9 +441,26 @@ object DownloadManager {
         } catch (e: Exception) { /* export is best-effort; the in-app copy is authoritative */ }
     }
 
+    /** Ask for notification permission at download time (Android 13+).
+     *  Denied is fine: the foreground service still runs, its
+     *  notification just stays hidden — never crash or block. */
+    private fun requestNotifyPermission(context: Context) {
+        if (Build.VERSION.SDK_INT < 33) return
+        val activity = context as? android.app.Activity ?: return
+        val granted = androidx.core.content.ContextCompat.checkSelfPermission(
+            activity, android.Manifest.permission.POST_NOTIFICATIONS) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        if (!granted) runCatching {
+            activity.requestPermissions(
+                arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1001)
+        }
+    }
+
     /** Returns "started" / "running" / "done" (already downloaded — the
      *  existing file is kept, no silent full re-download over it). */
     fun enqueue(context: Context, album: JmApi.Album): String {
+        init(context)
+        requestNotifyPermission(context)
         val existing = taskFor(album.id)
         if (existing?.state == State.RUNNING) return "running"
         if (isDownloaded(context, album.id)) {
@@ -352,14 +473,48 @@ object DownloadManager {
         run(context, task) {
             val detail = JmApi.album(album.id)
             val chapters = parseSeries(detail, album.id)
+            // Resolve chapter page lists 4-way (was unbounded parallel —
+            // a long series fired hundreds of requests at once and sat
+            // at 0/0 looking stuck). Each chapter retries 3 times; a
+            // chapter that still fails doesn't kill the others, it is
+            // reported by name after the rest resolve.
+            withContext(Dispatchers.Main) {
+                task.phase = Phase.RESOLVING; task.total = chapters.size; task.done = 0
+            }
+            val resolved = AtomicInteger(0)
+            val failedChapters = java.util.Collections.synchronizedList(mutableListOf<String>())
+            val sem = Semaphore(4)
             val chapterImages: List<List<String>> = coroutineScope {
-                chapters.map { (cid, _) ->
+                chapters.map { (cid, label) ->
                     async {
-                        val ch = JmApi.chapter(cid)
-                        val imgs = ch.optJSONArray("images")
-                        (0 until (imgs?.length() ?: 0)).map { imgs!!.optString(it) }
+                        val imgs = sem.withPermit {
+                            var result: List<String>? = null
+                            var attempt = 0
+                            while (result == null && attempt < 3) {
+                                attempt++
+                                try {
+                                    val arr = JmApi.chapter(cid).optJSONArray("images")
+                                    result = (0 until (arr?.length() ?: 0))
+                                        .map { arr!!.optString(it) }
+                                } catch (e: Exception) {
+                                    if (attempt < 3) kotlinx.coroutines.delay(400L * attempt)
+                                }
+                            }
+                            result
+                        }
+                        if (imgs == null) failedChapters.add(label)
+                        val n = resolved.incrementAndGet()
+                        withContext(Dispatchers.Main) { task.done = n }
+                        DownloadService.update(appContext)
+                        imgs ?: emptyList()
                     }
                 }.awaitAll()
+            }
+            if (failedChapters.isNotEmpty()) {
+                val shown = failedChapters.take(6).joinToString("、")
+                val more = if (failedChapters.size > 6) "…" else ""
+                throw IllegalStateException(
+                    "解析失败：${failedChapters.size} 章拉不到（$shown$more），检查网络后重试")
             }
             val pages = mutableListOf<Pair<String, String>>()
             chapters.zip(chapterImages).forEach { (ref, files) ->
@@ -371,6 +526,8 @@ object DownloadManager {
     }
 
     fun enqueueWnacg(context: Context, comic: WnacgComic, category: String = ""): String {
+        init(context)
+        requestNotifyPermission(context)
         val id = "wnacg-${comic.aid}"
         val existing = taskFor(id)
         if (existing?.state == State.RUNNING) return "running"
@@ -395,13 +552,21 @@ object DownloadManager {
      *  cleared failure can still resume by re-enqueueing. */
     fun clearFinished() {
         tasks.removeAll { it.state != State.RUNNING }
+        saveTasks()
     }
 
-    /** Source-aware retry for the downloads page. */
+    /** Source-aware retry / resume for the downloads page. Restored
+     *  tasks carry no album/comic object, so rebuild a minimal one from
+     *  the persisted identity — enqueue only needs id + title. */
     fun retry(context: Context, task: Task) {
         when {
             task.wnacg != null -> enqueueWnacg(context, task.wnacg, task.category)
             task.album != null -> enqueue(context, task.album)
+            task.source == "wnacg" -> enqueueWnacg(context,
+                WnacgComic(task.albumId.removePrefix("wnacg-"), task.title,
+                    task.cover, 0, ""), task.category)
+            else -> enqueue(context,
+                JmApi.Album(task.albumId, task.title, "", emptyList(), "", ""))
         }
     }
 
@@ -414,8 +579,17 @@ object DownloadManager {
     private fun run(context: Context, task: Task,
                     resolve: suspend () -> List<suspend () -> Bitmap>) {
         task.state = State.RUNNING
+        task.phase = Phase.RESOLVING
+        task.done = 0
+        task.total = 0
         task.error = null
         val appCtx = context.applicationContext
+        appContext = appCtx
+        saveTasks()
+        // Foreground service keeps the process alive in the background;
+        // best-effort — if the system refuses, the download still runs
+        // in-process and the persisted record covers a kill.
+        DownloadService.start(appCtx)
         scope.launch {
             try {
                 val fetchers = resolve()
@@ -427,7 +601,11 @@ object DownloadManager {
                 // repeat download and broke the progress UI.
                 val counter = AtomicInteger(
                     fetchers.indices.count { pageFile(stage, it).let { f -> f.exists() && f.length() > 0 } })
-                withContext(Dispatchers.Main) { task.total = fetchers.size; task.done = counter.get() }
+                withContext(Dispatchers.Main) {
+                    task.phase = Phase.DOWNLOADING
+                    task.total = fetchers.size; task.done = counter.get()
+                }
+                DownloadService.update(appCtx)
                 val missing = java.util.Collections.synchronizedList(mutableListOf<Int>())
                 val sem = Semaphore(8)
                 coroutineScope {
@@ -461,6 +639,9 @@ object DownloadManager {
                             if (!alreadyStaged) {
                                 val n = counter.incrementAndGet()
                                 withContext(Dispatchers.Main) { task.done = n }
+                                if (n % 10 == 0 || n == fetchers.size) {
+                                    DownloadService.update(appCtx)
+                                }
                             }
                         }
                     }.awaitAll()
@@ -478,6 +659,10 @@ object DownloadManager {
                 // half-written PDF (tapping it mid-assembly, or
                 // re-downloading over a good copy, used to surface as
                 // 「无法打开这个文件」).
+                withContext(Dispatchers.Main) {
+                    task.phase = Phase.ASSEMBLING; task.done = 0; task.total = fetchers.size
+                }
+                DownloadService.update(appCtx)
                 val safeTitle = task.title.replace(Regex("[\\\\/:*?\"<>|]"), "_").take(40)
                 val outFile = File(dir(appCtx), "${task.albumId}_$safeTitle.pdf")
                 val tmpFile = File(dir(appCtx), ".tmp-${task.albumId}.pdf")
@@ -492,6 +677,10 @@ object DownloadManager {
                         page.canvas.drawBitmap(bmp, 0f, 0f, null)
                         doc.finishPage(page)
                         bmp.recycle()
+                        if ((idx + 1) % 10 == 0 || idx + 1 == fetchers.size) {
+                            withContext(Dispatchers.Main) { task.done = idx + 1 }
+                            DownloadService.update(appCtx)
+                        }
                     }
                     tmpFile.outputStream().buffered().use { doc.writeTo(it) }
                 } finally {
@@ -514,12 +703,18 @@ object DownloadManager {
                     })
                 stage.deleteRecursively()
                 withContext(Dispatchers.Main) { task.state = State.DONE }
+                saveTasks()
             } catch (e: Exception) {
                 // Staged pages stay on disk: tapping 继续 resumes from them.
                 withContext(Dispatchers.Main) {
                     task.error = e.message ?: e.javaClass.simpleName
                     task.state = State.FAILED
                 }
+                saveTasks()
+            } finally {
+                if (tasks.none { it.state == State.RUNNING }) {
+                    DownloadService.stop(appCtx)
+                } else DownloadService.update(appCtx)
             }
         }
     }

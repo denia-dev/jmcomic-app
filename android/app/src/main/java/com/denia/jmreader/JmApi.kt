@@ -23,8 +23,8 @@ import javax.crypto.spec.SecretKeySpec
 object JmApi {
     private const val SEED = "185Hcomic3PAPP7R"
     private const val DOMAIN_FILE_SECRET = "diosfjckwpqpdfjkvnqQjsik" // public client key, ships in every open JM client
-    @Volatile var apiHost = "www.cdnhjk.net"
-    @Volatile var imgHost = "cdn-msp3.jmapiproxy3.cc"
+    @Volatile var apiHost = "www.cdnbtd.net"
+    @Volatile var imgHost = "cdn-msp.jmdanjonproxy.vip"
     @Volatile var version = "2.1.12"
 
     @Volatile var authToken: String? = null   // jwt
@@ -33,6 +33,13 @@ object JmApi {
     private val client = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
+        .build()
+    /** Image hosts fail fast so pool rotation reaches a working host in
+     *  seconds, not minutes: a black-holed host used to burn the full
+     *  15s connect + 30s read timeout before the next one was tried. */
+    val imgClient: OkHttpClient = client.newBuilder()
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(8, TimeUnit.SECONDS)
         .build()
     private val bootstrapMutex = Mutex()
     @Volatile private var bootstrapped = false
@@ -516,11 +523,11 @@ object JmApi {
     fun coverUrl(id: String) = "https://$imgHost/media/albums/${id}_3x4.jpg"
     fun photoUrl(chapterId: String, file: String) = "https://$imgHost/media/photos/$chapterId/$file"
 
-    suspend fun fetchBytes(url: String): ByteArray = withContext(Dispatchers.IO) {
+    suspend fun fetchBytes(url: String, fast: Boolean = false): ByteArray = withContext(Dispatchers.IO) {
         val req = Request.Builder().url(url)
             .header("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36")
             .build()
-        client.newCall(req).execute().use { resp ->
+        (if (fast) imgClient else client).newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) throw ApiException("图片加载失败 ${resp.code}")
             resp.body?.bytes() ?: throw ApiException("图片为空")
         }
@@ -535,7 +542,7 @@ object JmApi {
         var last: Exception? = null
         for (h in Lines.orderedImgHosts()) {
             try {
-                val b = fetchBytes("https://$h/media/photos/$chapterId/$file")
+                val b = fetchBytes("https://$h/media/photos/$chapterId/$file", fast = true)
                 Lines.promoteImgHost(h)
                 return b
             } catch (e: Exception) { last = e }
