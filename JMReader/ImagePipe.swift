@@ -114,7 +114,7 @@ final class ImagePipe {
         }
         guard let downloaded = raw else { return nil }
         if scrambleNum > 0 { return Self.descramble(downloaded, num: scrambleNum) }
-        return downloaded.byPreparingForDisplay() ?? downloaded
+        return await downloaded.byPreparingForDisplay() ?? downloaded
     }
 
     private func fetchWithRace(path: String, targetWidth: CGFloat) async -> (String, Data, UIImage)? {
