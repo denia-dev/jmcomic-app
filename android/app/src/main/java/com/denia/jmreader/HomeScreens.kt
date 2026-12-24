@@ -315,6 +315,9 @@ fun SearchScreen(router: Router, history: HistoryStore) {
     var queries by remember { mutableStateOf(history.queries()) }
     var orderIdx by remember { mutableIntStateOf(0) }
     var typeIdx by remember { mutableIntStateOf(0) }
+    // Bumped on every submit / order / type tap so the result grid is
+    // rebuilt and refetched even when the visible key would not change.
+    var refreshTick by remember { mutableIntStateOf(0) }
     var redirectAlbum by remember { mutableStateOf<JmApi.Album?>(null) }
     val order = SEARCH_ORDERS[orderIdx].second
     val s0 = submitted
@@ -344,7 +347,13 @@ fun SearchScreen(router: Router, history: HistoryStore) {
 
     Column(Modifier.fillMaxSize().padding(top = 10.dp)) {
         OutlinedTextField(
-            value = query, onValueChange = { query = it },
+            value = query,
+            onValueChange = {
+                query = it
+                // Clearing the box leaves the search: back to history /
+                // recommendations instead of stale results.
+                if (it.isBlank()) { submitted = null; redirectAlbum = null }
+            },
             placeholder = { Text("搜索标题 / 作者") },
             singleLine = true,
             shape = RoundedCornerShape(50),
@@ -358,12 +367,15 @@ fun SearchScreen(router: Router, history: HistoryStore) {
             trailingIcon = {
                 TextButton(onClick = {
                     val q = query.trim()
-                    if (q.isNotEmpty()) { submitted = q; history.add(q); queries = history.queries() }
+                    if (q.isNotEmpty()) {
+                        submitted = q; refreshTick++
+                        history.add(q); queries = history.queries()
+                    }
                 }) { Text("搜索", color = Pink) }
             }
         )
-        OptionChipRow(SEARCH_TYPES, typeIdx) { typeIdx = it }
-        OptionChipRow(SEARCH_ORDERS.map { it.first }, orderIdx) { orderIdx = it }
+        OptionChipRow(SEARCH_TYPES, typeIdx) { typeIdx = it; refreshTick++ }
+        OptionChipRow(SEARCH_ORDERS.map { it.first }, orderIdx) { orderIdx = it; refreshTick++ }
         val s = submitted
         val red = redirectAlbum
         if (s != null && red != null) {
@@ -385,7 +397,7 @@ fun SearchScreen(router: Router, history: HistoryStore) {
                     items(queries) { q ->
                         Surface(shape = RoundedCornerShape(50), color = MaterialTheme.colorScheme.surface,
                             border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                            modifier = Modifier.clickable { query = q; submitted = q }) {
+                            modifier = Modifier.clickable { query = q; submitted = q; refreshTick++ }) {
                             Text(q, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
                         }
                     }
@@ -396,7 +408,12 @@ fun SearchScreen(router: Router, history: HistoryStore) {
             // A random page per visit (was pinned to page 1 forever, like iOS).
             PagedGrid(loader = { p -> if (p == 1) JmApi.categoryFilter("doujin", (1..60).random()) else emptyList() }, router = router, key = "doujin-rec")
         } else {
-            PagedGrid(loader = { p -> JmApi.search(s, p, order, typeIdx).second }, router = router, key = "search-$s-$order-$typeIdx")
+            // key() forces a full rebuild (state + effects + scroll) on
+            // every submit/order/type change, so the list always refetches.
+            key("search-$s-$order-$typeIdx-$refreshTick") {
+                PagedGrid(loader = { p -> JmApi.search(s, p, order, typeIdx).second },
+                    router = router, key = "search-$s-$order-$typeIdx-$refreshTick")
+            }
         }
     }
 }

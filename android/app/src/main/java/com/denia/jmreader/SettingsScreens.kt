@@ -1,5 +1,6 @@
 package com.denia.jmreader
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -43,6 +44,32 @@ fun SettingsScreen(router: Router, account: AccountStore) {
                         onCheckedChange = { Settings.updateAutoCheckIn(it) },
                         colors = SwitchDefaults.colors(checkedTrackColor = Pink, checkedThumbColor = Color.White),
                     )
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+            IosCard(radius = 16.dp, modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp)) {
+                    Text("外观", fontSize = 16.sp)
+                    Text("浅色 / 深色 / 跟随系统", fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Spacer(Modifier.height(10.dp))
+                    val modes = listOf("system" to "跟随系统", "light" to "浅色", "dark" to "深色")
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        modes.forEach { (value, label) ->
+                            val sel = Settings.themeMode == value
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = if (sel) Pink else MaterialTheme.colorScheme.surface,
+                                border = if (sel) null else androidx.compose.foundation.BorderStroke(
+                                    1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                modifier = Modifier.clickable { Settings.updateThemeMode(value) }
+                            ) {
+                                Text(label, fontSize = 13.sp,
+                                    color = if (sel) Color.White else MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp))
+                            }
+                        }
+                    }
                 }
             }
             Spacer(Modifier.height(10.dp))

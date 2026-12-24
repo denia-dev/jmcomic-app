@@ -799,7 +799,13 @@ fun DetailScreen(dest: DetailDest, router: Router, account: AccountStore, librar
                                 toast = "已收藏"
                             }
                         }, shape = RoundedCornerShape(14.dp)) { Text(if (fav) "已收藏" else "收藏", color = Pink) }
-                        OutlinedButton(onClick = { DownloadManager.enqueue(context, albumModel); toast = "已加入下载，去下载页看进度" },
+                        OutlinedButton(onClick = {
+                            toast = when (DownloadManager.enqueue(context, albumModel)) {
+                                "done" -> "已下载，去下载页打开"
+                                "running" -> "下载中，去下载页看进度"
+                                else -> "已加入下载，去下载页看进度"
+                            }
+                        },
                             shape = RoundedCornerShape(14.dp)) {
                             Text("下载", color = Pink)
                         }
@@ -948,7 +954,11 @@ fun DownloadsScreen(router: Router) {
                     }
                 }
                 DownloadManager.tasks.forEach { t ->
-                    Row(Modifier.padding(vertical = 8.dp),
+                    Row(Modifier.padding(vertical = 8.dp)
+                        .clickable(enabled = t.state == DownloadManager.State.DONE) {
+                            // Finished task opens its file right away.
+                            DownloadManager.fileFor(context, t.albumId)?.let { viewing = it }
+                        },
                         verticalAlignment = Alignment.CenterVertically) {
                         Box {
                             if (t.source == "wnacg") {
@@ -968,7 +978,9 @@ fun DownloadsScreen(router: Router) {
                                 DownloadManager.State.FAILED -> "失败" + (t.error?.let { "：$it" } ?: "")
                             }, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             if (t.state == DownloadManager.State.RUNNING && t.total > 0) {
-                                LinearProgressIndicator(progress = { t.done.toFloat() / t.total }, color = Pink,
+                                LinearProgressIndicator(
+                                    progress = { (t.done.toFloat() / t.total).coerceIn(0f, 1f) },
+                                    color = Pink,
                                     modifier = Modifier.fillMaxWidth().padding(top = 4.dp))
                             }
                         }

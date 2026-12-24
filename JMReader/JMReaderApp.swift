@@ -12,6 +12,8 @@ struct JMReaderApp: App {
     @StateObject private var localBooks = LocalBookStore()
     @StateObject private var updater = UpdateChecker()
     @Environment(\.scenePhase) private var scenePhase
+    // Appearance: "system" | "light" | "dark" (settings picker).
+    @AppStorage("settings.themeMode") private var themeMode = "system"
 
     var body: some Scene {
         WindowGroup {
@@ -30,6 +32,8 @@ struct JMReaderApp: App {
                     .tag(1)
             }
             .tint(accentPink)
+            .preferredColorScheme(themeMode == "light" ? .light
+                                  : themeMode == "dark" ? .dark : nil)
             .tabMinimizeOnScroll()
             .task(id: account.username) {
                 await AutoCheckIn.runIfNeeded(account: account)

@@ -2008,6 +2008,7 @@ struct SettingsView: View {
     @EnvironmentObject var blockStore: BlockTagStore
     @EnvironmentObject var updater: UpdateChecker
     @AppStorage("settings.autoCheckIn") private var autoCheckIn = true
+    @AppStorage("settings.themeMode") private var themeMode = "system"
     @State private var storageBytes: Int64?
     @State private var apiModeText = "自动"
 
@@ -2028,6 +2029,23 @@ struct SettingsView: View {
                         Toggle("", isOn: $autoCheckIn)
                             .labelsHidden()
                             .tint(accentPink)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                    Divider().padding(.leading, 52)
+                    HStack(spacing: 12) {
+                        Image(systemName: "circle.lefthalf.filled")
+                            .foregroundColor(accentPink)
+                            .frame(width: 24)
+                        Text("外观").foregroundColor(.primary)
+                        Spacer()
+                        Picker("外观", selection: $themeMode) {
+                            Text("跟随系统").tag("system")
+                            Text("浅色").tag("light")
+                            Text("深色").tag("dark")
+                        }
+                        .pickerStyle(.segmented)
+                        .frame(width: 210)
                     }
                     .padding(.horizontal, 16)
                     .padding(.vertical, 12)

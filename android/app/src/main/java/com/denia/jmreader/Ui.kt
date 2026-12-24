@@ -58,15 +58,24 @@ val Blue = Color(0xFF0091FF)
 
 @Composable
 fun JmTheme(content: @Composable () -> Unit) {
-    val dark = isSystemInDarkTheme()
+    // User-selectable appearance (settings): follow system / light / dark.
+    val dark = when (Settings.themeMode) {
+        "light" -> false
+        "dark" -> true
+        else -> isSystemInDarkTheme()
+    }
     val scheme = if (dark) darkColorScheme(
         primary = Pink, secondary = Blue,
         background = Color(0xFF0E0E12), surface = Color(0xFF17171D), surfaceVariant = Color(0xFF22222A),
         outlineVariant = Color(0xFF2A2A33),
+        onBackground = Color(0xFFF2F2F7), onSurface = Color(0xFFF2F2F7),
+        onSurfaceVariant = Color(0xFFB8B8C4),
     ) else lightColorScheme(
         primary = Pink, secondary = Blue,
         background = Color(0xFFF2F2F7), surface = Color.White, surfaceVariant = Color(0xFFEFEFF4),
         outlineVariant = Color(0xFFE2E2E8),
+        onBackground = Color(0xFF1A1A1E), onSurface = Color(0xFF1A1A1E),
+        onSurfaceVariant = Color(0xFF6B6B76),
     )
     MaterialTheme(colorScheme = scheme, content = content)
 }
@@ -248,7 +257,11 @@ object DownloadManager {
     private fun pageFile(stage: File, idx: Int) = File(stage, "%05d.jpg".format(idx))
 
     fun files(context: Context): List<File> {
-        val result = dir(context).listFiles { f -> f.isFile && (f.extension == "pdf" || f.extension == "cbz") }
+        // Dotfiles are in-progress assembly temp files — never list them,
+        // a half-written PDF must not be openable.
+        val result = dir(context).listFiles { f ->
+            f.isFile && !f.name.startsWith(".") && (f.extension == "pdf" || f.extension == "cbz")
+        }
             ?.sortedByDescending { it.lastModified() } ?: emptyList()
         val liveNames = result.mapTo(HashSet()) { it.name }
         val stale = meta(context).all.keys.filter { it !in liveNames }
@@ -260,6 +273,9 @@ object DownloadManager {
 
     fun isDownloaded(context: Context, albumId: String): Boolean =
         files(context).any { albumIdOf(context, it) == albumId }
+
+    fun fileFor(context: Context, albumId: String): File? =
+        files(context).firstOrNull { albumIdOf(context, it) == albumId }
 
     fun share(context: Context, file: File) {
         val uri: Uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
@@ -276,10 +292,30 @@ object DownloadManager {
         if (Build.VERSION.SDK_INT < 29) return
         try {
             val resolver = context.contentResolver
+            // Replace our previous export of the same book instead of
+            // piling up duplicates in the system Downloads folder.
+            runCatching {
+                resolver.query(MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                    arrayOf(MediaStore.Downloads._ID),
+                    "${MediaStore.Downloads.DISPLAY_NAME} = ? AND " +
+                        "${MediaStore.Downloads.RELATIVE_PATH} LIKE ?",
+                    arrayOf(file.name, "Download/JMReader%"), null)?.use { c ->
+                    while (c.moveToNext()) {
+                        val id = c.getLong(0)
+                        runCatching {
+                            resolver.delete(
+                                android.content.ContentUris.withAppendedId(
+                                    MediaStore.Downloads.EXTERNAL_CONTENT_URI, id),
+                                null, null)
+                        }
+                    }
+                }
+            }
             val values = ContentValues().apply {
                 put(MediaStore.Downloads.DISPLAY_NAME, file.name)
                 put(MediaStore.Downloads.MIME_TYPE, "application/pdf")
                 put(MediaStore.Downloads.RELATIVE_PATH, "Download/JMReader")
+                put(MediaStore.Downloads.IS_PENDING, 1)
             }
             val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return
             var ok = false
@@ -289,13 +325,29 @@ object DownloadManager {
                 }
                 ok = true
             } catch (e: Exception) { /* fall through to cleanup */ }
-            if (!ok) runCatching { resolver.delete(uri, null, null) }
+            if (ok) {
+                // Publish only once fully written, so the exported copy is
+                // never visible half-finished.
+                runCatching {
+                    resolver.update(uri, ContentValues().apply {
+                        put(MediaStore.Downloads.IS_PENDING, 0)
+                    }, null, null)
+                }
+            } else runCatching { resolver.delete(uri, null, null) }
         } catch (e: Exception) { /* export is best-effort; the in-app copy is authoritative */ }
     }
 
-    fun enqueue(context: Context, album: JmApi.Album) {
+    /** Returns "started" / "running" / "done" (already downloaded — the
+     *  existing file is kept, no silent full re-download over it). */
+    fun enqueue(context: Context, album: JmApi.Album): String {
         val existing = taskFor(album.id)
-        if (existing?.state == State.RUNNING) return
+        if (existing?.state == State.RUNNING) return "running"
+        if (isDownloaded(context, album.id)) {
+            if (existing == null) {
+                tasks.add(0, Task(album, null, "", State.DONE, 0, 0))
+            } else existing.state = State.DONE
+            return "done"
+        }
         val task = existing ?: Task(album, null, "", State.RUNNING, 0, 0).also { tasks.add(0, it) }
         run(context, task) {
             val detail = JmApi.album(album.id)
@@ -315,12 +367,19 @@ object DownloadManager {
             }
             pages.map { (cid, f) -> suspend { Descramble.decode(JmApi.fetchPhoto(cid, f), cid, f) } }
         }
+        return "started"
     }
 
-    fun enqueueWnacg(context: Context, comic: WnacgComic, category: String = "") {
+    fun enqueueWnacg(context: Context, comic: WnacgComic, category: String = ""): String {
         val id = "wnacg-${comic.aid}"
         val existing = taskFor(id)
-        if (existing?.state == State.RUNNING) return
+        if (existing?.state == State.RUNNING) return "running"
+        if (isDownloaded(context, id)) {
+            if (existing == null) {
+                tasks.add(0, Task(null, comic, category, State.DONE, 0, 0))
+            } else existing.state = State.DONE
+            return "done"
+        }
         val task = existing ?: Task(null, comic, category, State.RUNNING, 0, 0)
             .also { tasks.add(0, it) }
         run(context, task) {
@@ -328,6 +387,7 @@ object DownloadManager {
                 suspend { WnacgClient.fetchPageBitmap(url) }
             }
         }
+        return "started"
     }
 
     /** Drop finished (done/failed) job rows, iOS clearFinished. Running
@@ -361,6 +421,10 @@ object DownloadManager {
                 val fetchers = resolve()
                 if (fetchers.isEmpty()) throw IllegalStateException("没有可下载的页面")
                 val stage = stagingDir(appCtx, task.albumId)
+                // Counter starts at the already-staged count and only
+                // newly fetched pages increment it — counting skipped
+                // pages again pushed done past total on every resume /
+                // repeat download and broke the progress UI.
                 val counter = AtomicInteger(
                     fetchers.indices.count { pageFile(stage, it).let { f -> f.exists() && f.length() > 0 } })
                 withContext(Dispatchers.Main) { task.total = fetchers.size; task.done = counter.get() }
@@ -370,7 +434,8 @@ object DownloadManager {
                     fetchers.mapIndexed { idx, fetch ->
                         async {
                             val out = pageFile(stage, idx)
-                            if (!(out.exists() && out.length() > 0)) {
+                            val alreadyStaged = out.exists() && out.length() > 0
+                            if (!alreadyStaged) {
                                 sem.withPermit {
                                     var ok = false
                                     var attempt = 0
@@ -393,8 +458,10 @@ object DownloadManager {
                                     }
                                 }
                             }
-                            val n = counter.incrementAndGet()
-                            withContext(Dispatchers.Main) { task.done = n }
+                            if (!alreadyStaged) {
+                                val n = counter.incrementAndGet()
+                                withContext(Dispatchers.Main) { task.done = n }
+                            }
                         }
                     }.awaitAll()
                 }
@@ -405,9 +472,15 @@ object DownloadManager {
                         "下载失败：缺 ${missing.size} 页（$shown$more），检查网络后重试")
                 }
                 // Assemble the PDF one page at a time from disk, so a long
-                // book never sits in memory as raw bitmaps.
+                // book never sits in memory as raw bitmaps. Write to a
+                // hidden temp file first and rename into place only when
+                // complete: the final name must never point at a
+                // half-written PDF (tapping it mid-assembly, or
+                // re-downloading over a good copy, used to surface as
+                // 「无法打开这个文件」).
                 val safeTitle = task.title.replace(Regex("[\\\\/:*?\"<>|]"), "_").take(40)
                 val outFile = File(dir(appCtx), "${task.albumId}_$safeTitle.pdf")
+                val tmpFile = File(dir(appCtx), ".tmp-${task.albumId}.pdf")
                 val doc = android.graphics.pdf.PdfDocument()
                 try {
                     for (idx in fetchers.indices) {
@@ -420,9 +493,18 @@ object DownloadManager {
                         doc.finishPage(page)
                         bmp.recycle()
                     }
-                    outFile.outputStream().buffered().use { doc.writeTo(it) }
+                    tmpFile.outputStream().buffered().use { doc.writeTo(it) }
                 } finally {
                     doc.close()
+                }
+                if (tmpFile.length() == 0L) {
+                    tmpFile.delete()
+                    throw IllegalStateException("PDF 生成失败")
+                }
+                if (outFile.exists()) outFile.delete()
+                if (!tmpFile.renameTo(outFile)) {
+                    tmpFile.copyTo(outFile, overwrite = true)
+                    tmpFile.delete()
                 }
                 exportToDownloads(appCtx, outFile)
                 saveMeta(appCtx, outFile, task.albumId, task.title,

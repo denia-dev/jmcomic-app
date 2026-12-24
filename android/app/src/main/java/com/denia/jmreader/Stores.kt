@@ -633,6 +633,8 @@ object Settings {
         private set
     var homeSource by mutableStateOf("jm") // "jm" | "wnacg"
         private set
+    var themeMode by mutableStateOf("system") // "system" | "light" | "dark"
+        private set
 
     fun init(context: Context) {
         if (prefs != null) return
@@ -646,6 +648,7 @@ object Settings {
         novelFontSize = p.getInt("novelFontSize", 17)
         favSortNewest = p.getBoolean("favSortNewest", true)
         homeSource = p.getString("homeSource", "jm") ?: "jm"
+        themeMode = p.getString("themeMode", "system") ?: "system"
     }
 
     fun updateAutoCheckIn(v: Boolean) { autoCheckIn = v; prefs?.edit()?.putBoolean("autoCheckIn", v)?.apply() }
@@ -656,6 +659,7 @@ object Settings {
     fun updateReaderRtl(v: Boolean) { readerRtl = v; prefs?.edit()?.putBoolean("readerRtl", v)?.apply() }
     fun updateFavSortNewest(v: Boolean) { favSortNewest = v; prefs?.edit()?.putBoolean("favSortNewest", v)?.apply() }
     fun updateHomeSource(v: String) { homeSource = v; prefs?.edit()?.putString("homeSource", v)?.apply() }
+    fun updateThemeMode(v: String) { themeMode = v; prefs?.edit()?.putString("themeMode", v)?.apply() }
 
     var autoCheckinDay: String
         get() = prefs?.getString("autoCheckinDay", "") ?: ""
