@@ -199,11 +199,14 @@ fun PdfViewerScreen(file: File, onBack: () -> Unit) {
             } else LazyColumn(
                 state = listState,
                 modifier = Modifier.fillMaxSize().pointerInput(file) {
-                    detectTapGestures {
-                        // A tap landing while still scrolling/flinging
-                        // doesn't toggle (same anti-mistouch rule as the
-                        // online reader).
-                        if (!listState.isScrollInProgress) {
+                    detectTapGestures { offset ->
+                        // Only the center area toggles chrome (same
+                        // anti-mistouch rule as the online reader); a tap
+                        // landing while still scrolling/flinging doesn't
+                        // toggle either.
+                        val inCenter = offset.x in size.width * 0.3f..size.width * 0.7f &&
+                            offset.y in size.height / 3f..size.height * 2f / 3f
+                        if (inCenter && !listState.isScrollInProgress) {
                             chromeVisible = !chromeVisible
                         }
                     }
@@ -244,10 +247,10 @@ fun PdfViewerScreen(file: File, onBack: () -> Unit) {
                 if (pageCount > 0) {
                     Text(
                         "${currentPage + 1} / $pageCount", fontSize = 12.sp,
-                        color = Color.White.copy(alpha = 0.8f),
-                        modifier = Modifier.padding(end = 10.dp)
+                        color = Color.White.copy(alpha = 0.8f)
                     )
                 }
+                ReaderBrightnessButton()
             }
             Row(
                 Modifier.fillMaxWidth().padding(horizontal = 10.dp),
@@ -267,7 +270,6 @@ fun PdfViewerScreen(file: File, onBack: () -> Unit) {
                         color = Pink, fontSize = 12.sp)
                 }
             }
-            ReaderBrightnessRow()
             }
         }
 

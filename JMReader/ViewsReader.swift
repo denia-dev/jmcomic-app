@@ -22,6 +22,7 @@ struct ReaderView: View {
     @State private var seriesFromAPI: [ChapterRef] = []
     @State private var currentPage: Int = 0
     @State private var showChrome = true
+    @State private var showBrightness = false
     @State private var loading = true
     @State private var loadFailed = false
     @State private var jumpTarget: Int?
@@ -77,8 +78,11 @@ struct ReaderView: View {
             if loading { ProgressView().tint(.white) }
         }
         .toolbar(.hidden, for: .navigationBar)
-        .restoreSwipeBack()
-        .swipeAnywhereBack(enabled: !sliderEditing) {
+        // Horizontal paging owns sideways drags: both the edge pop
+        // gesture and swipe-anywhere-back stay off in page mode, or
+        // turning back a page pops the reader instead.
+        .restoreSwipeBack(enabled: !paged)
+        .swipeAnywhereBack(enabled: !sliderEditing && !paged) {
             if Date().timeIntervalSince(sliderEditEndedAt) > 0.35 { dismiss() }
         }
         .onChange(of: readerRTL) { _ in
@@ -93,6 +97,7 @@ struct ReaderView: View {
             readingStats.recordPage(episodeId: chapterId, pageIndex: newPage, chapterPages: pages.count)
         }
         .onChange(of: chapterId) { _ in pullOver = 0 }
+        .onChange(of: showChrome) { if !$0 { showBrightness = false } }
         .task(id: chapterId) { await loadNextPreview() }
                         .task {
             if !didInit {
@@ -149,6 +154,7 @@ struct ReaderView: View {
     }
 
     private var scrollContent: some View {
+        GeometryReader { geo in
         ScrollView {
             LazyVStack(spacing: 0) {
                 ForEach(Array(pages.enumerated()), id: \.offset) { idx, file in
@@ -178,9 +184,15 @@ struct ReaderView: View {
                 }
             }
         }
-        .simultaneousGesture(TapGesture().onEnded {
+        .simultaneousGesture(SpatialTapGesture(coordinateSpace: .local).onEnded { value in
+            // Only the center area toggles chrome; taps elsewhere in
+            // scroll mode were too easy to trigger by accident.
+            let x = value.location.x / max(geo.size.width, 1)
+            let y = value.location.y / max(geo.size.height, 1)
+            guard (0.3...0.7).contains(x), (1.0 / 3.0...2.0 / 3.0).contains(y) else { return }
             withAnimation(.easeInOut(duration: 0.2)) { showChrome.toggle() }
         })
+        }
     }
 
     // MARK: - paged (horizontal) mode
@@ -246,6 +258,12 @@ struct ReaderView: View {
                     .padding(.horizontal, 10).padding(.vertical, 6)
                     .glassSurface(RoundedRectangle(cornerRadius: 10))
                 Spacer()
+                Button { withAnimation(.easeInOut(duration: 0.2)) { showBrightness.toggle() } } label: {
+                    Image(systemName: "sun.max")
+                        .font(.subheadline)
+                        .padding(9)
+                        .glassSurface(Circle(), interactive: true)
+                }
                 Menu {
                     Button(paged ? "上下卷轴" : "✓ 上下卷轴") { readerMode = "scroll" }
                     Button(paged ? "✓ 横向翻页" : "横向翻页") { readerMode = "page" }
@@ -268,19 +286,23 @@ struct ReaderView: View {
             .foregroundColor(.white)
             .padding(.horizontal, 12)
             Spacer()
-            HStack(spacing: 10) {
-                Image(systemName: "sun.min").font(.footnote)
-                Slider(value: $readerBrightness, in: 0.15...1) { editing in
-                    sliderEditing = editing
-                    if !editing { sliderEditEndedAt = Date() }
+            if showBrightness {
+                HStack(spacing: 8) {
+                    Image(systemName: "sun.min").font(.footnote)
+                    Slider(value: $readerBrightness, in: 0.15...1) { editing in
+                        sliderEditing = editing
+                        if !editing { sliderEditEndedAt = Date() }
+                    }
+                    .tint(accentPink)
+                    Image(systemName: "sun.max").font(.footnote)
                 }
-                .tint(accentPink)
-                Image(systemName: "sun.max").font(.footnote)
+                .foregroundColor(.white)
+                .padding(.horizontal, 14).padding(.vertical, 4)
+                .frame(width: 260)
+                .glassSurface(RoundedRectangle(cornerRadius: 24))
+                .padding(.bottom, 8)
+                .transition(.opacity)
             }
-            .foregroundColor(.white)
-            .padding(.horizontal, 16).padding(.vertical, 6)
-            .glassSurface(RoundedRectangle(cornerRadius: 30))
-            .padding(.horizontal, 10).padding(.bottom, 8)
             // Single slim row, about as tall as the round chrome buttons:
             // prev / page count / slider / next (user-approved mock, 2026-11-03).
             HStack(spacing: 10) {

@@ -134,6 +134,21 @@ fun ReaderBrightnessRow() {
     }
 }
 
+/** Sun button in the top chrome; the brightness slider only appears
+ * in a small popup on tap, instead of a permanent full-width row. */
+@Composable
+fun ReaderBrightnessButton() {
+    var expanded by remember { mutableStateOf(false) }
+    Box {
+        TextButton(onClick = { expanded = true }) {
+            Text("☀", color = Pink, fontSize = 16.sp)
+        }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }, containerColor = Color(0xFF2B2B2B)) {
+            Box(Modifier.width(260.dp)) { ReaderBrightnessRow() }
+        }
+    }
+}
+
 private fun LazyListState.isAtEnd(): Boolean {
     val info = layoutInfo
     val last = info.visibleItemsInfo.lastOrNull() ?: return false
@@ -397,10 +412,14 @@ fun ReaderScreen(dest: ReaderDest, router: Router) {
             } else {
                 Box(
                     Modifier.fillMaxSize().pointerInput(chapterId) {
-                        detectTapGestures {
-                            // Anti-mistouch: a tap landing while the list
-                            // is still scrolling/flinging doesn't toggle.
-                            if (!listState.isScrollInProgress && !transState.value) {
+                        detectTapGestures { offset ->
+                            // Only the center area toggles chrome; taps
+                            // elsewhere were too easy to trigger. Also a
+                            // tap landing while the list is still
+                            // scrolling/flinging doesn't toggle.
+                            val inCenter = offset.x in size.width * 0.3f..size.width * 0.7f &&
+                                offset.y in size.height / 3f..size.height * 2f / 3f
+                            if (inCenter && !listState.isScrollInProgress && !transState.value) {
                                 chromeVisible = !chromeVisible
                             }
                         }
@@ -455,6 +474,7 @@ fun ReaderScreen(dest: ReaderDest, router: Router) {
                             )
                         }
                         Text("$pageNow / ${files.size}", fontSize = 12.sp, color = Color.White.copy(alpha = 0.8f))
+                        ReaderBrightnessButton()
                     }
                     Row(
                         Modifier.fillMaxWidth().padding(horizontal = 10.dp),
@@ -472,7 +492,6 @@ fun ReaderScreen(dest: ReaderDest, router: Router) {
                             }
                         }
                     }
-                    ReaderBrightnessRow()
                 }
             }
 

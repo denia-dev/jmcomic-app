@@ -11,6 +11,7 @@ struct LocalPdfView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var showChrome = true
+    @State private var showBrightness = false
     @State private var currentPage = 0
     @State private var pageCount = 0
     @State private var sliderValue: Double = 0
@@ -40,13 +41,16 @@ struct LocalPdfView: View {
         }
         .toolbar(.hidden, for: .navigationBar)
         .toolbar(.hidden, for: .tabBar)
-        .restoreSwipeBack()
-        .swipeAnywhereBack(enabled: !sliderEditing) {
+        // Same as the online reader: page mode owns sideways drags,
+        // so both back gestures stay off while paging horizontally.
+        .restoreSwipeBack(enabled: !paged)
+        .swipeAnywhereBack(enabled: !sliderEditing && !paged) {
             if Date().timeIntervalSince(sliderEditEndedAt) > 0.35 { dismiss() }
         }
         .onChange(of: currentPage) { page in
             if !sliderEditing { sliderValue = Double(page) }
         }
+        .onChange(of: showChrome) { if !$0 { showBrightness = false } }
     }
 
     private var chromeOverlay: some View {
@@ -61,6 +65,12 @@ struct LocalPdfView: View {
                     .padding(.horizontal, 10).padding(.vertical, 6)
                     .glassSurface(RoundedRectangle(cornerRadius: 10))
                 Spacer()
+                Button { withAnimation(.easeInOut(duration: 0.2)) { showBrightness.toggle() } } label: {
+                    Image(systemName: "sun.max")
+                        .font(.subheadline)
+                        .padding(9)
+                        .glassSurface(Circle(), interactive: true)
+                }
                 Menu {
                     Button(paged ? "上下卷轴" : "✓ 上下卷轴") { readerMode = "scroll" }
                     Button(paged ? "✓ 横向翻页" : "横向翻页") { readerMode = "page" }
@@ -78,19 +88,23 @@ struct LocalPdfView: View {
             .foregroundColor(.white)
             .padding(.horizontal, 12)
             Spacer()
-            HStack(spacing: 10) {
-                Image(systemName: "sun.min").font(.footnote)
-                Slider(value: $readerBrightness, in: 0.15...1) { editing in
-                    sliderEditing = editing
-                    if !editing { sliderEditEndedAt = Date() }
+            if showBrightness {
+                HStack(spacing: 8) {
+                    Image(systemName: "sun.min").font(.footnote)
+                    Slider(value: $readerBrightness, in: 0.15...1) { editing in
+                        sliderEditing = editing
+                        if !editing { sliderEditEndedAt = Date() }
+                    }
+                    .tint(accentPink)
+                    Image(systemName: "sun.max").font(.footnote)
                 }
-                .tint(accentPink)
-                Image(systemName: "sun.max").font(.footnote)
+                .foregroundColor(.white)
+                .padding(.horizontal, 14).padding(.vertical, 4)
+                .frame(width: 260)
+                .glassSurface(RoundedRectangle(cornerRadius: 24))
+                .padding(.bottom, 8)
+                .transition(.opacity)
             }
-            .foregroundColor(.white)
-            .padding(.horizontal, 16).padding(.vertical, 6)
-            .glassSurface(RoundedRectangle(cornerRadius: 30))
-            .padding(.horizontal, 10).padding(.bottom, 8)
             if pageCount > 0 {
                 HStack(spacing: 10) {
                     Text("\(currentPage + 1) / \(pageCount)")
@@ -138,7 +152,7 @@ private struct PdfKitView: UIViewRepresentable {
         DispatchQueue.main.async { pageCount = count }
 
         let tap = UITapGestureRecognizer(target: context.coordinator,
-                                         action: #selector(Coordinator.handleTap))
+                                         action: #selector(Coordinator.handleTap(_:)))
         // Don't steal touches from PDFView's own scroll/zoom gestures;
         // the tap only toggles the chrome overlay.
         tap.cancelsTouchesInView = false
@@ -180,7 +194,18 @@ private struct PdfKitView: UIViewRepresentable {
 
         init(parent: PdfKitView) { self.parent = parent }
 
-        @objc func handleTap() { parent.onTap() }
+        @objc func handleTap(_ sender: UITapGestureRecognizer) {
+            // Scroll mode: only the center area toggles chrome, taps
+            // elsewhere were too easy to trigger by accident.
+            if !parent.paged, let view = sender.view {
+                let p = sender.location(in: view)
+                let x = p.x / max(view.bounds.width, 1)
+                let y = p.y / max(view.bounds.height, 1)
+                guard (0.3...0.7).contains(x),
+                      (1.0 / 3.0...2.0 / 3.0).contains(y) else { return }
+            }
+            parent.onTap()
+        }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
                                shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {

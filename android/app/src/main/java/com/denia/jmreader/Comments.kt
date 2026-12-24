@@ -161,7 +161,8 @@ fun CommentsScreen(dest: CommentsDest, router: Router, account: AccountStore) {
                     Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center,
                 ) {
-                    Text("评论加载失败", fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                    Text("评论加载失败", fontSize = 16.sp, fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface)
                     Spacer(Modifier.height(12.dp))
                     Button(onClick = { scope.launch { loadFirst() } },
                         colors = ButtonDefaults.buttonColors(containerColor = Pink)) {
@@ -267,12 +268,14 @@ private fun CommentRow(c: JmApi.Comment) {
         Column(Modifier.weight(1f)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(c.name, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1,
+                    color = MaterialTheme.colorScheme.onSurface,
                     modifier = Modifier.weight(1f, fill = false))
                 Spacer(Modifier.weight(1f))
                 Text(c.dateText, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             Spacer(Modifier.height(3.dp))
-            Text(if (c.text.isEmpty()) "[图片]" else c.text, fontSize = 15.sp)
+            Text(if (c.text.isEmpty()) "[图片]" else c.text, fontSize = 15.sp,
+                color = MaterialTheme.colorScheme.onSurface)
         }
     }
 }

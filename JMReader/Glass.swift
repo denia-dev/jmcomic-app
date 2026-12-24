@@ -30,15 +30,44 @@ extension View {
 
 /// When the navigation bar is hidden (reader), UIKit disables the system's
 /// interactive pop gesture. This restores it on the enclosing nav controller.
+/// In horizontal paging mode the reader passes enabled=false: the edge pop
+/// gesture would fight page turns, so it stays off until the mode switches
+/// back to scrolling or the reader disappears (restored on the way out so
+/// the page underneath keeps its swipe back).
 struct PopGestureRestorer: UIViewControllerRepresentable {
-    func makeUIViewController(context: Context) -> UIViewController { RestorerVC() }
-    func updateUIViewController(_ vc: UIViewController, context: Context) {}
+    var enabled: Bool = true
+
+    func makeUIViewController(context: Context) -> UIViewController {
+        let vc = RestorerVC()
+        vc.popEnabled = enabled
+        return vc
+    }
+    func updateUIViewController(_ vc: UIViewController, context: Context) {
+        (vc as? RestorerVC)?.setPopEnabled(enabled)
+    }
 
     final class RestorerVC: UIViewController {
+        var popEnabled = true
+
+        func setPopEnabled(_ enabled: Bool) {
+            popEnabled = enabled
+            apply()
+        }
+
         override func viewDidAppear(_ animated: Bool) {
             super.viewDidAppear(animated)
-            if let nav = navigationController {
-                nav.interactivePopGestureRecognizer?.isEnabled = true
+            apply()
+        }
+
+        override func viewWillDisappear(_ animated: Bool) {
+            super.viewWillDisappear(animated)
+            navigationController?.interactivePopGestureRecognizer?.isEnabled = true
+        }
+
+        private func apply() {
+            guard let nav = navigationController else { return }
+            nav.interactivePopGestureRecognizer?.isEnabled = popEnabled
+            if popEnabled {
                 nav.interactivePopGestureRecognizer?.delegate = nil
             }
         }
@@ -46,7 +75,9 @@ struct PopGestureRestorer: UIViewControllerRepresentable {
 }
 
 extension View {
-    func restoreSwipeBack() -> some View { background(PopGestureRestorer()) }
+    func restoreSwipeBack(enabled: Bool = true) -> some View {
+        background(PopGestureRestorer(enabled: enabled))
+    }
 
     /// Swipe rightwards from anywhere on screen (not just the edge) to go
     /// back. Only fires on clearly horizontal drags, so vertical scrolling
