@@ -6,6 +6,9 @@ import android.graphics.BitmapFactory
 import android.content.SharedPreferences
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -35,7 +38,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -44,6 +49,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import coil.request.CachePolicy
 import coil.request.ImageRequest
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
@@ -339,11 +345,17 @@ object WnacgClient {
 // MARK: image loading (Referer header; Coil memory/disk cache)
 
 @Composable
-private fun wnacgImageRequest(url: String): ImageRequest {
+private fun wnacgImageRequest(url: String, retryTick: Int = 0): ImageRequest {
     val context = LocalContext.current
-    return remember(url) {
+    return remember(url, retryTick) {
         ImageRequest.Builder(context)
             .data(url)
+            .apply {
+                if (retryTick > 0) {
+                    memoryCachePolicy(CachePolicy.DISABLED)
+                    diskCachePolicy(CachePolicy.DISABLED)
+                }
+            }
             .addHeader("Referer", "https://www.wnacg.com/")
             .addHeader("User-Agent",
                 "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15")
@@ -875,7 +887,8 @@ fun WnacgDetailScreen(dest: WnacgDetailDest, router: Router) {
     }
 }
 
-// MARK: reader (black vertical scroll, tap toggles chrome)
+// MARK: reader (scroll / page modes, brightness, progress jump —
+// mirrors the JM reader; mode, RTL and brightness share Settings)
 
 @Composable
 fun WnacgReaderScreen(dest: WnacgReaderDest, router: Router) {
@@ -884,8 +897,22 @@ fun WnacgReaderScreen(dest: WnacgReaderDest, router: Router) {
     var loadFailed by remember(comic.aid) { mutableStateOf(false) }
     var chromeVisible by remember { mutableStateOf(true) }
     var currentPage by remember(comic.aid) { mutableIntStateOf(1) }
+    var mode by remember { mutableStateOf(Settings.readerMode) }
+    var rtl by remember { mutableStateOf(Settings.readerRtl) }
+    var scrub by remember(comic.aid) { mutableStateOf<Float?>(null) }
+    var failedPages by remember(comic.aid) { mutableStateOf<Set<Int>>(emptySet()) }
+    var retryNonce by remember(comic.aid) { mutableIntStateOf(0) }
     val listState = rememberLazyListState()
+    val pagerState = rememberPagerState(initialPage = 0, pageCount = { urls.size })
     val scope = rememberCoroutineScope()
+    ReaderBrightnessEffect()
+
+    fun recordPage(p: Int) {
+        if (urls.isEmpty() || p !in 1..urls.size || p == currentPage) return
+        currentPage = p
+        WnacgStore.record(comic, p)
+        ReadingStats.recordPage("wnacg-${comic.aid}", p - 1, urls.size)
+    }
 
     suspend fun load() {
         loadFailed = false
@@ -895,7 +922,10 @@ fun WnacgReaderScreen(dest: WnacgReaderDest, router: Router) {
             WnacgStore.record(comic, currentPage)
             ReadingStats.recordChapter("wnacg-${comic.aid}", "wnacg-${comic.aid}")
             ReadingStats.recordPage("wnacg-${comic.aid}", currentPage - 1, urls.size)
-            if (currentPage > 1) listState.scrollToItem(currentPage - 1)
+            if (currentPage > 1) {
+                if (mode == "page") pagerState.scrollToPage(currentPage - 1)
+                else listState.scrollToItem(currentPage - 1)
+            }
         } catch (e: CancellationException) { throw e }
         catch (e: Exception) { loadFailed = true }
     }
@@ -904,16 +934,23 @@ fun WnacgReaderScreen(dest: WnacgReaderDest, router: Router) {
         while (true) { delay(10_000); ReadingStats.addSeconds(10) }
     }
 
-    // Track the topmost visible page for the chrome counter + history.
+    // Track the visible page for the chrome counter + history (both modes).
     val firstVisible by remember { derivedStateOf { listState.firstVisibleItemIndex } }
-    LaunchedEffect(firstVisible, urls.size) {
-        if (urls.isNotEmpty() && firstVisible in urls.indices) {
-            val p = firstVisible + 1
-            if (p != currentPage) {
-                currentPage = p
-                WnacgStore.record(comic, p)
-                ReadingStats.recordPage("wnacg-${comic.aid}", p - 1, urls.size)
-            }
+    LaunchedEffect(firstVisible) {
+        if (mode != "page" && urls.isNotEmpty() && firstVisible in urls.indices) {
+            recordPage(firstVisible + 1)
+        }
+    }
+    LaunchedEffect(pagerState.currentPage) {
+        if (mode == "page" && urls.isNotEmpty()) recordPage(pagerState.currentPage + 1)
+    }
+
+    fun jumpTo(page: Int) {
+        if (urls.isEmpty()) return
+        val target = page.coerceIn(1, urls.size)
+        scope.launch {
+            if (mode == "page") pagerState.animateScrollToPage(target - 1)
+            else listState.scrollToItem(target - 1)
         }
     }
 
@@ -929,38 +966,142 @@ fun WnacgReaderScreen(dest: WnacgReaderDest, router: Router) {
             }
             urls.isEmpty() -> CircularProgressIndicator(color = Color.White,
                 modifier = Modifier.align(Alignment.Center))
-            else -> LazyColumn(state = listState, modifier = Modifier.fillMaxSize()
-                .clickable(
-                    interactionSource = remember {
-                        androidx.compose.foundation.interaction.MutableInteractionSource()
-                    },
-                    indication = null,
-                ) { chromeVisible = !chromeVisible }) {
-                items(urls.size, key = { it }) { index ->
-                    WnacgReaderPage(urls[index])
+            mode == "page" -> Box(Modifier.fillMaxSize()) {
+                HorizontalPager(state = pagerState, reverseLayout = rtl,
+                    modifier = Modifier.fillMaxSize()) { p ->
+                    WnacgReaderPage(urls[p], fillScreen = true,
+                        externalRetry = retryNonce,
+                        onFailedChange = { failed ->
+                            if (failed && p !in failedPages) failedPages += p else if (!failed && p in failedPages) failedPages -= p
+                        })
                 }
-                item {
-                    Box(Modifier.fillMaxWidth().padding(vertical = 24.dp),
-                        contentAlignment = Alignment.Center) {
-                        Text("— 本话完 —", fontSize = 12.sp, color = Color.Gray)
+                // Side tap zones step a page, center toggles chrome;
+                // a failed current page retries on any tap.
+                Row(Modifier.fillMaxSize()) {
+                    Box(Modifier.weight(0.3f).fillMaxHeight().pointerInput(comic.aid, rtl) {
+                        detectTapGestures {
+                            if (pagerState.currentPage in failedPages) retryNonce++
+                            else jumpTo(pagerState.currentPage + 1 + if (rtl) 1 else -1)
+                        }
+                    })
+                    Box(Modifier.weight(0.4f).fillMaxHeight().pointerInput(comic.aid) {
+                        detectTapGestures {
+                            if (pagerState.currentPage in failedPages) retryNonce++
+                            else chromeVisible = !chromeVisible
+                        }
+                    })
+                    Box(Modifier.weight(0.3f).fillMaxHeight().pointerInput(comic.aid, rtl) {
+                        detectTapGestures {
+                            if (pagerState.currentPage in failedPages) retryNonce++
+                            else jumpTo(pagerState.currentPage + 1 + if (rtl) -1 else 1)
+                        }
+                    })
+                }
+            }
+            else -> Box(
+                Modifier.fillMaxSize().pointerInput(comic.aid) {
+                    detectTapGestures { offset ->
+                        val inCenter = offset.x in size.width * 0.3f..size.width * 0.7f &&
+                            offset.y in size.height / 3f..size.height * 2f / 3f
+                        if (inCenter && !listState.isScrollInProgress) {
+                            chromeVisible = !chromeVisible
+                        }
+                    }
+                }
+            ) {
+                LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
+                    items(urls.size, key = { it }) { index ->
+                        WnacgReaderPage(urls[index], fillScreen = false,
+                            externalRetry = retryNonce,
+                            onFailedChange = { failed ->
+                                if (failed && index !in failedPages) failedPages += index else if (!failed && index in failedPages) failedPages -= index
+                            })
+                    }
+                    item {
+                        Box(Modifier.fillMaxWidth().padding(vertical = 24.dp),
+                            contentAlignment = Alignment.Center) {
+                            Text("— 本话完 —", fontSize = 12.sp, color = Color.Gray)
+                        }
                     }
                 }
             }
         }
-        if (chromeVisible) {
-            Row(Modifier.fillMaxWidth().align(Alignment.TopCenter)
-                .background(Color.Black.copy(alpha = 0.55f))
-                .padding(horizontal = 16.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = { router.pop() }, modifier = Modifier.size(32.dp)) {
-                    Icon(Icons.Default.Close, contentDescription = "关闭",
-                        tint = Color.White, modifier = Modifier.size(20.dp))
+
+        if (chromeVisible && urls.isNotEmpty()) {
+            Column(
+                Modifier.fillMaxWidth().align(Alignment.TopCenter)
+                    .background(Brush.verticalGradient(
+                        listOf(Color.Black.copy(alpha = 0.75f), Color.Transparent)))
+                    .windowInsetsPadding(WindowInsets.statusBars)
+            ) {
+                Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(onClick = { router.pop() }) {
+                        Text("‹ 返回", color = Pink, fontSize = 15.sp)
+                    }
+                    Text(comic.title, fontSize = 14.sp, fontWeight = FontWeight.Bold,
+                        color = Color.White, maxLines = 1,
+                        overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                    Text("$currentPage / ${urls.size}", fontSize = 12.sp,
+                        color = Color.White.copy(alpha = 0.8f))
+                    ReaderBrightnessButton()
                 }
-                Spacer(Modifier.width(8.dp))
-                Text(comic.title, fontSize = 14.sp, color = Color.White, maxLines = 1,
-                    overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                if (urls.isNotEmpty()) {
-                    Text("$currentPage / ${urls.size}", fontSize = 12.sp, color = Color.White)
+                Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(onClick = {
+                        mode = if (mode == "page") "scroll" else "page"
+                        Settings.updateReaderMode(mode)
+                        scope.launch {
+                            if (mode == "page") pagerState.scrollToPage(currentPage - 1)
+                            else listState.scrollToItem(currentPage - 1)
+                        }
+                    }) {
+                        Text(if (mode == "page") "翻页模式 · 切回滚动" else "滚动模式 · 切到翻页",
+                            color = Pink, fontSize = 12.sp)
+                    }
+                    Spacer(Modifier.weight(1f))
+                    if (mode == "page") {
+                        TextButton(onClick = {
+                            rtl = !rtl
+                            Settings.updateReaderRtl(rtl)
+                        }) {
+                            Text(if (rtl) "方向：从右往左" else "方向：从左往右",
+                                color = Pink, fontSize = 12.sp)
+                        }
+                    }
+                }
+            }
+
+            // Bottom progress bar: drag to scrub, release to jump.
+            Column(
+                Modifier.fillMaxWidth().align(Alignment.BottomCenter)
+                    .background(Brush.verticalGradient(
+                        listOf(Color.Transparent, Color.Black.copy(alpha = 0.75f))))
+                    .windowInsetsPadding(WindowInsets.navigationBars)
+                    .padding(horizontal = 16.dp, vertical = 8.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("${(scrub ?: currentPage.toFloat()).toInt()}",
+                        fontSize = 12.sp, color = Color.White)
+                    if (urls.size >= 2) {
+                        Slider(
+                            value = scrub ?: currentPage.toFloat(),
+                            onValueChange = { scrub = it },
+                            onValueChangeFinished = {
+                                val target = (scrub ?: currentPage.toFloat()).toInt()
+                                scrub = null
+                                jumpTo(target)
+                            },
+                            valueRange = 1f..urls.size.toFloat(),
+                            steps = if (urls.size > 2) urls.size - 2 else 0,
+                            colors = SliderDefaults.colors(
+                                thumbColor = Pink, activeTrackColor = Pink),
+                            modifier = Modifier.weight(1f)
+                        )
+                    } else {
+                        Spacer(Modifier.weight(1f))
+                    }
+                    Text("${urls.size}", fontSize = 12.sp, color = Color.White)
                 }
             }
         }
@@ -968,17 +1109,61 @@ fun WnacgReaderScreen(dest: WnacgReaderDest, router: Router) {
 }
 
 @Composable
-private fun WnacgReaderPage(url: String) {
+private fun WnacgReaderPage(
+    url: String,
+    fillScreen: Boolean,
+    externalRetry: Int,
+    onFailedChange: (Boolean) -> Unit,
+) {
     // Placeholder holds a 3:4 slot until the page lands, then the slot
     // adopts the image's real aspect so nothing is cropped.
     var ratio by remember(url) { mutableFloatStateOf(3f / 4f) }
-    Box(Modifier.fillMaxWidth().background(Color.White.copy(alpha = 0.07f))) {
-        AsyncImage(model = wnacgImageRequest(url), contentDescription = null,
-            contentScale = ContentScale.FillWidth,
-            onSuccess = { state ->
-                val size = state.painter.intrinsicSize
-                if (size.width > 0 && size.height > 0) ratio = size.width / size.height
-            },
-            modifier = Modifier.fillMaxWidth().aspectRatio(ratio))
+    var failed by remember(url) { mutableStateOf(false) }
+    var loading by remember(url) { mutableStateOf(true) }
+    var retryTick by remember(url) { mutableIntStateOf(0) }
+    LaunchedEffect(externalRetry) {
+        if (externalRetry > 0 && failed) {
+            failed = false
+            loading = true
+            retryTick++
+        }
+    }
+    Box(
+        Modifier.fillMaxWidth()
+            .then(if (fillScreen) Modifier.fillMaxHeight() else Modifier)
+            .background(Color.White.copy(alpha = 0.07f)),
+        contentAlignment = Alignment.Center
+    ) {
+        if (failed) {
+            Box(
+                Modifier.fillMaxWidth().aspectRatio(0.72f)
+                    .clickable {
+                        failed = false
+                        loading = true
+                        onFailedChange(false)
+                        retryTick++
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                Text("这一页加载失败，点此重试", color = Pink, fontSize = 12.sp)
+            }
+        } else {
+            AsyncImage(model = wnacgImageRequest(url, retryTick),
+                contentDescription = null,
+                contentScale = ContentScale.FillWidth,
+                onSuccess = { state ->
+                    val size = state.painter.intrinsicSize
+                    if (size.width > 0 && size.height > 0) ratio = size.width / size.height
+                    loading = false
+                    onFailedChange(false)
+                },
+                onError = {
+                    loading = false
+                    failed = true
+                    onFailedChange(true)
+                },
+                modifier = Modifier.fillMaxWidth().aspectRatio(ratio))
+            if (loading) CircularProgressIndicator(color = Pink)
+        }
     }
 }
