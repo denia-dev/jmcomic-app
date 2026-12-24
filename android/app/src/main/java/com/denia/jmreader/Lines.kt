@@ -160,13 +160,13 @@ object Lines {
         }
         try {
             val obj = JSONObject(String(JmApi.fetchBytes(FALLBACK_LIST_URL), Charsets.UTF_8))
-            val apiArr = obj.optJSONArray("api_hosts")
+            val apiArr = obj.optJSONArray("api") ?: obj.optJSONArray("api_hosts")
             if (apiArr != null) {
                 val extra = (0 until apiArr.length()).map { apiArr.optString(it) }
                     .filter { it.isNotEmpty() && apiPool.none { l -> l.host == it } }
                 if (extra.isNotEmpty()) { apiPool = apiPool + extra.map { Line(it, it) }; changed = true }
             }
-            val imgArr = obj.optJSONArray("img_hosts")
+            val imgArr = obj.optJSONArray("img") ?: obj.optJSONArray("img_hosts")
             if (imgArr != null) {
                 val extra = (0 until imgArr.length()).map { imgArr.optString(it) }
                     .filter { it.isNotEmpty() && !imgPool.contains(it) }

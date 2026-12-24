@@ -18,6 +18,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.*
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
@@ -308,6 +309,7 @@ fun OptionChipRow(options: List<String>, selected: Int, onSelect: (Int) -> Unit)
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SearchScreen(router: Router, history: HistoryStore) {
     var query by remember { mutableStateOf("") }
@@ -318,13 +320,18 @@ fun SearchScreen(router: Router, history: HistoryStore) {
     // Bumped on every submit / order / type tap so the result grid is
     // rebuilt and refetched even when the visible key would not change.
     var refreshTick by remember { mutableIntStateOf(0) }
+    // Pull-to-refresh on the idle page reshuffles the recommendations
+    // (new random page) without touching the search state.
+    var recTick by remember { mutableIntStateOf(0) }
+    var refreshing by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
     var redirectAlbum by remember { mutableStateOf<JmApi.Album?>(null) }
     val order = SEARCH_ORDERS[orderIdx].second
     val s0 = submitted
 
     // Pure-numeric queries: the API answers with redirect_aid — jump straight
     // to that album instead of showing an empty result grid.
-    LaunchedEffect(s0, order, typeIdx) {
+    LaunchedEffect(s0, order, typeIdx, refreshTick) {
         redirectAlbum = null
         val query2 = s0 ?: return@LaunchedEffect
         if (query2.isEmpty() || !query2.all { it.isDigit() }) return@LaunchedEffect
@@ -378,41 +385,62 @@ fun SearchScreen(router: Router, history: HistoryStore) {
         OptionChipRow(SEARCH_ORDERS.map { it.first }, orderIdx) { orderIdx = it; refreshTick++ }
         val s = submitted
         val red = redirectAlbum
-        if (s != null && red != null) {
-            Text("编号直达", fontWeight = FontWeight.Bold, fontSize = 14.sp,
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp))
-            LazyVerticalGrid(GridCells.Fixed(3), modifier = Modifier.weight(1f).padding(horizontal = 14.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                item { AlbumCard(red, router) }
-            }
-        } else if (s == null) {
-            if (queries.isNotEmpty()) {
-                Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text("历史", fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                    Spacer(Modifier.weight(1f))
-                    TextButton(onClick = { history.clear(); queries = emptyList() }) { Text("清空", fontSize = 12.sp) }
+        // Pull down to refetch: search results re-run the current
+        // keyword/order/type; the idle page reshuffles recommendations.
+        // The indicator is timed out locally — the grid itself shows its
+        // own loading state once rebuilt.
+        PullToRefreshBox(
+            isRefreshing = refreshing,
+            onRefresh = {
+                if (!refreshing) {
+                    refreshing = true
+                    if (s == null) recTick++ else refreshTick++
+                    scope.launch { delay(700); refreshing = false }
                 }
-                LazyRow(contentPadding = PaddingValues(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(queries) { q ->
-                        Surface(shape = RoundedCornerShape(50), color = MaterialTheme.colorScheme.surface,
-                            border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                            modifier = Modifier.clickable { query = q; submitted = q; refreshTick++ }) {
-                            Text(q, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
+            },
+            modifier = Modifier.weight(1f)
+        ) {
+            Column(Modifier.fillMaxSize()) {
+                if (s != null && red != null) {
+                    Text("编号直达", fontWeight = FontWeight.Bold, fontSize = 14.sp,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp))
+                    LazyVerticalGrid(GridCells.Fixed(3), modifier = Modifier.weight(1f).padding(horizontal = 14.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        item { AlbumCard(red, router) }
+                    }
+                } else if (s == null) {
+                    if (queries.isNotEmpty()) {
+                        Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text("历史", fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                            Spacer(Modifier.weight(1f))
+                            TextButton(onClick = { history.clear(); queries = emptyList() }) { Text("清空", fontSize = 12.sp) }
+                        }
+                        LazyRow(contentPadding = PaddingValues(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            items(queries) { q ->
+                                Surface(shape = RoundedCornerShape(50), color = MaterialTheme.colorScheme.surface,
+                                    border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                    modifier = Modifier.clickable { query = q; submitted = q; refreshTick++ }) {
+                                    Text(q, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
+                                }
+                            }
                         }
                     }
+                    Text("同人推荐", fontWeight = FontWeight.Bold, fontSize = 14.sp,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp))
+                    // A random page per visit (was pinned to page 1 forever, like iOS);
+                    // recTick in the key makes pull-to-refresh draw a new page.
+                    key("doujin-rec-$recTick") {
+                        PagedGrid(loader = { p -> if (p == 1) JmApi.categoryFilter("doujin", (1..60).random()) else emptyList() }, router = router, key = "doujin-rec-$recTick")
+                    }
+                } else {
+                    // key() forces a full rebuild (state + effects + scroll) on
+                    // every submit/order/type change, so the list always refetches.
+                    key("search-$s-$order-$typeIdx-$refreshTick") {
+                        PagedGrid(loader = { p -> JmApi.search(s, p, order, typeIdx).second },
+                            router = router, key = "search-$s-$order-$typeIdx-$refreshTick")
+                    }
                 }
-            }
-            Text("同人推荐", fontWeight = FontWeight.Bold, fontSize = 14.sp,
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp))
-            // A random page per visit (was pinned to page 1 forever, like iOS).
-            PagedGrid(loader = { p -> if (p == 1) JmApi.categoryFilter("doujin", (1..60).random()) else emptyList() }, router = router, key = "doujin-rec")
-        } else {
-            // key() forces a full rebuild (state + effects + scroll) on
-            // every submit/order/type change, so the list always refetches.
-            key("search-$s-$order-$typeIdx-$refreshTick") {
-                PagedGrid(loader = { p -> JmApi.search(s, p, order, typeIdx).second },
-                    router = router, key = "search-$s-$order-$typeIdx-$refreshTick")
             }
         }
     }
