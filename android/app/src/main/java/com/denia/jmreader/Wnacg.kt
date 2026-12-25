@@ -263,20 +263,30 @@ object WnacgClient {
         return urls
     }
 
-    /** Fetch one page image as a bitmap for the download pipeline.
-     *  紳士 pages are plain webp/jpeg (no JM scrambling), decoded as-is. */
-    suspend fun fetchPageBitmap(url: String): Bitmap = withContext(Dispatchers.IO) {
+    /** Fetch raw page image bytes without decoding, so download pipelines can
+     *  run network fetches at higher concurrency than bitmap decoding. */
+    suspend fun fetchPageBytes(url: String): ByteArray = withContext(Dispatchers.IO) {
         val req = Request.Builder().url(url)
             .header("User-Agent", UA)
             .header("Referer", "$BASE/")
             .build()
         client.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) throw Exception("请求失败 ${resp.code}")
-            val bytes = resp.body?.bytes() ?: throw Exception("空响应")
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                ?: throw Exception("图片解码失败")
+            resp.body?.bytes() ?: throw Exception("空响应")
         }
     }
+
+    /** Decode raw 紳士 page bytes (plain webp/jpeg, no JM scrambling) 1:1. */
+    fun decodePageBitmap(bytes: ByteArray): Bitmap {
+        val opts = BitmapFactory.Options().apply { inScaled = false }
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+            ?: throw Exception("图片解码失败")
+    }
+
+    /** Fetch one page image as a bitmap for the download pipeline.
+     *  紳士 pages are plain webp/jpeg (no JM scrambling), decoded as-is. */
+    suspend fun fetchPageBitmap(url: String): Bitmap =
+        decodePageBitmap(fetchPageBytes(url))
 
     fun parseList(html: String): List<WnacgComic> {
         // One <li> per album; split first so fields stay paired.

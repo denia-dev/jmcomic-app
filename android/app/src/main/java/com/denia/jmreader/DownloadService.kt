@@ -57,6 +57,7 @@ class DownloadService : Service() {
         private const val CHANNEL_ID = "downloads"
         private const val NOTIF_ID = 2001
         @Volatile private var running = false
+        private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
 
         fun start(context: Context) {
             runCatching {
@@ -72,13 +73,23 @@ class DownloadService : Service() {
             }
         }
 
-        /** Refresh the ongoing notification with current phase progress. */
+        /** Refresh the ongoing notification with current phase progress.
+         *  Always reads DownloadManager.tasks on the main thread to avoid
+         *  racing Compose snapshot state mutations. */
         fun update(context: Context?) {
-            val ctx = context ?: return
+            val ctx = context?.applicationContext ?: return
             if (!running) return
-            runCatching {
-                val nm = ctx.getSystemService(NotificationManager::class.java)
-                nm?.notify(NOTIF_ID, buildNotification(ctx))
+            val post = Runnable {
+                if (!running) return@Runnable
+                runCatching {
+                    val nm = ctx.getSystemService(NotificationManager::class.java)
+                    nm?.notify(NOTIF_ID, buildNotification(ctx))
+                }
+            }
+            if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+                post.run()
+            } else {
+                mainHandler.post(post)
             }
         }
 

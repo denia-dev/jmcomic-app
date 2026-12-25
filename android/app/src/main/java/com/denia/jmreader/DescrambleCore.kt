@@ -26,22 +26,36 @@ object DescrambleCore {
         return (ord % x) * 2 + 2
     }
 
-    /**
-     * Rearrange row-major ARGB pixels of a scrambled page into the restored
-     * image. Returns [src] unchanged when there is nothing to do.
-     */
-    fun descramblePixels(src: IntArray, w: Int, h: Int, num: Int): IntArray {
-        if (num <= 1) return src
+    /** One horizontal band mapping from scrambled [srcY] to restored [dstY]. */
+    data class Band(val srcY: Int, val dstY: Int, val height: Int)
+
+    /** Compute exact band mappings for an image of height [h] split into [num] bands. */
+    fun bands(h: Int, num: Int): List<Band> {
+        if (num <= 1) return emptyList()
         val band = h / num
         val rem = h % num
-        if (band == 0) return src
-        val dst = IntArray(w * h)
+        if (band == 0) return emptyList()
+        val out = ArrayList<Band>(num)
         for (i in 0 until num) {
             var move = band
             val srcY = h - move * (i + 1) - rem
             var dstY = move * i
             if (i == 0) move += rem else dstY += rem
-            System.arraycopy(src, srcY * w, dst, dstY * w, move * w)
+            out.add(Band(srcY, dstY, move))
+        }
+        return out
+    }
+
+    /**
+     * Rearrange row-major ARGB pixels of a scrambled page into the restored
+     * image. Returns [src] unchanged when there is nothing to do.
+     */
+    fun descramblePixels(src: IntArray, w: Int, h: Int, num: Int): IntArray {
+        val plan = bands(h, num)
+        if (plan.isEmpty()) return src
+        val dst = IntArray(w * h)
+        for (b in plan) {
+            System.arraycopy(src, b.srcY * w, dst, b.dstY * w, b.height * w)
         }
         return dst
     }
