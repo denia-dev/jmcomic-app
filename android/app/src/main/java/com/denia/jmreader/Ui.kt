@@ -46,6 +46,7 @@ import coil.ImageLoader
 import coil.compose.AsyncImage
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -277,7 +278,10 @@ object DownloadManager {
             if (id.isEmpty() || taskFor(id) != null) continue
             if (isDownloaded(context, id)) continue
             val stage = File(dir(context), ".staging-$id")
-            val staged = stage.listFiles()?.count { it.isFile && it.length() > 0 } ?: 0
+            cleanTempStageFiles(stage)
+            val staged = stage.listFiles()?.count {
+                it.name.endsWith(".jpg") && isValidStagedJpeg(it)
+            } ?: 0
             val failed = o.optString("state") == State.FAILED.name
             val task = Task(null, null, o.optString("category"),
                 if (failed) State.FAILED else State.PAUSED, staged, 0,
@@ -368,6 +372,48 @@ object DownloadManager {
     private fun stagingDir(context: Context, albumId: String): File =
         File(dir(context), ".staging-$albumId").apply { mkdirs() }
     private fun pageFile(stage: File, idx: Int) = File(stage, "%05d.jpg".format(idx))
+
+    private fun cleanTempStageFiles(stage: File) {
+        if (!stage.isDirectory) return
+        stage.listFiles { f -> f.isFile && f.name.endsWith(".tmp") }?.forEach { it.delete() }
+    }
+
+    /** Verify a staged JPEG has valid SOI (FFD8) and EOI (FFD9) markers so a
+     *  truncated file from an abrupt kill or older build is never skipped on
+     *  resume and never breaks PDF assembly. */
+    private fun isValidStagedJpeg(file: File): Boolean {
+        if (!file.isFile) return false
+        val len = file.length()
+        if (len < 4L) return false
+        return runCatching {
+            java.io.RandomAccessFile(file, "r").use { raf ->
+                if (raf.read() != 0xFF || raf.read() != 0xD8) return@use false
+                raf.seek(len - 2L)
+                raf.read() == 0xFF && raf.read() == 0xD9
+            }
+        }.getOrDefault(false)
+    }
+
+    /** Write a staged JPEG via a hidden temp file and rename into place so
+     *  process death mid-compress can never leave a half-written %05d.jpg. */
+    private fun writeStagedJpegAtomic(stage: File, out: File, bmp: Bitmap): Boolean {
+        val tmp = File(stage, ".${out.name}.tmp")
+        try {
+            tmp.outputStream().buffered().use {
+                if (!bmp.compress(Bitmap.CompressFormat.JPEG, 88, it)) return false
+                it.flush()
+            }
+            if (!isValidStagedJpeg(tmp)) return false
+            if (out.exists()) out.delete()
+            if (!tmp.renameTo(out)) {
+                tmp.copyTo(out, overwrite = true)
+                tmp.delete()
+            }
+            return isValidStagedJpeg(out)
+        } finally {
+            if (tmp.exists()) tmp.delete()
+        }
+    }
 
     fun files(context: Context): List<File> {
         // Dotfiles are in-progress assembly temp files — never list them,
@@ -529,7 +575,12 @@ object DownloadManager {
             chapters.zip(chapterImages).forEach { (ref, files) ->
                 files.forEach { pages.add(ref.first to it) }
             }
-            pages.map { (cid, f) -> suspend { Descramble.decode(JmApi.fetchPhoto(cid, f), cid, f) } }
+            pages.map { (cid, f) ->
+                PageJob(
+                    fetchRaw = { JmApi.fetchPhoto(cid, f) },
+                    decode = { raw -> Descramble.decode(raw as ByteArray, cid, f) },
+                )
+            }
         }
         return "started"
     }
@@ -550,7 +601,10 @@ object DownloadManager {
             .also { tasks.add(0, it) }
         run(context, task) {
             WnacgClient.pageUrls(comic.aid).map { url ->
-                suspend { WnacgClient.fetchPageBitmap(url) }
+                PageJob(
+                    fetchRaw = { Unit },
+                    decode = { WnacgClient.fetchPageBitmap(url) },
+                )
             }
         }
         return "started"
@@ -563,6 +617,17 @@ object DownloadManager {
     fun clearFinished() {
         tasks.removeAll { it.state == State.DONE || it.state == State.FAILED }
         saveTasks()
+    }
+
+    /** Discard a paused or failed task and remove its staged page cache. */
+    fun discard(context: Context, task: Task) {
+        if (task.state == State.RUNNING) return
+        val appCtx = context.applicationContext
+        appContext = appCtx
+        tasks.remove(task)
+        saveTasks()
+        val stage = File(dir(appCtx), ".staging-${task.albumId}")
+        scope.launch { stage.deleteRecursively() }
     }
 
     /** Source-aware retry / resume for the downloads page. Restored
@@ -580,14 +645,22 @@ object DownloadManager {
         }
     }
 
-    /** Shared pipeline: resolve page fetchers, stage each page to a JPEG on
-     *  disk (8-way parallel, 3 attempts per page; pages already on disk are
-     *  skipped so a retry resumes), then stream the staged pages into a PDF.
-     *  A page that still fails after retries fails the whole job with an
-     *  explicit missing-page report — never a silently incomplete PDF
-     *  marked done (iOS build 108 semantics). */
+    /** Separates raw network download from bitmap decode/descramble so we can
+     *  keep 6 downloads in flight while capping simultaneous decoded bitmaps
+     *  at 2 to prevent OOM on tall/high-res multi-volume series. */
+    private class PageJob(
+        val fetchRaw: suspend () -> Any,
+        val decode: suspend (Any) -> Bitmap,
+    )
+
+    /** Shared pipeline: resolve page jobs, stage each page atomically to a JPEG
+     *  on disk (6-way in-flight download, 2-way decode/compress, 3 attempts per
+     *  page; valid pages already on disk are skipped so a retry resumes), then
+     *  stream the staged pages into a PDF. A page that still fails after retries
+     *  fails the whole job with an explicit missing-page report — never a
+     *  silently incomplete PDF marked done (iOS build 108 semantics). */
     private fun run(context: Context, task: Task,
-                    resolve: suspend () -> List<suspend () -> Bitmap>) {
+                    resolve: suspend () -> List<PageJob>) {
         task.state = State.RUNNING
         task.phase = Phase.RESOLVING
         task.done = 0
@@ -602,42 +675,54 @@ object DownloadManager {
         DownloadService.start(appCtx)
         scope.launch {
             try {
-                val fetchers = resolve()
-                if (fetchers.isEmpty()) throw IllegalStateException("没有可下载的页面")
+                val jobs = resolve()
+                if (jobs.isEmpty()) throw IllegalStateException("没有可下载的页面")
                 val stage = stagingDir(appCtx, task.albumId)
-                // Counter starts at the already-staged count and only
-                // newly fetched pages increment it — counting skipped
-                // pages again pushed done past total on every resume /
-                // repeat download and broke the progress UI.
+                cleanTempStageFiles(stage)
+                // Counter starts at the already-staged valid count and only
+                // newly fetched pages increment it — counting skipped pages
+                // again pushed done past total on every resume / repeat
+                // download and broke the progress UI.
                 val counter = AtomicInteger(
-                    fetchers.indices.count { pageFile(stage, it).let { f -> f.exists() && f.length() > 0 } })
+                    jobs.indices.count { isValidStagedJpeg(pageFile(stage, it)) })
                 withContext(Dispatchers.Main) {
                     task.phase = Phase.DOWNLOADING
-                    task.total = fetchers.size; task.done = counter.get()
+                    task.total = jobs.size; task.done = counter.get()
+                    DownloadService.update(appCtx)
                 }
-                DownloadService.update(appCtx)
                 val missing = java.util.Collections.synchronizedList(mutableListOf<Int>())
-                val sem = Semaphore(8)
+                val inFlightSem = Semaphore(6)
+                val decodeSem = Semaphore(2)
                 coroutineScope {
-                    fetchers.mapIndexed { idx, fetch ->
+                    jobs.mapIndexed { idx, job ->
                         async {
                             val out = pageFile(stage, idx)
-                            val alreadyStaged = out.exists() && out.length() > 0
+                            val alreadyStaged = isValidStagedJpeg(out)
                             if (!alreadyStaged) {
-                                sem.withPermit {
+                                if (out.exists()) out.delete()
+                                inFlightSem.withPermit {
                                     var ok = false
                                     var attempt = 0
                                     while (!ok && attempt < 3) {
                                         attempt++
                                         try {
-                                            val bmp = fetch()
-                                            out.outputStream().buffered().use {
-                                                bmp.compress(Bitmap.CompressFormat.JPEG, 88, it)
+                                            val raw = job.fetchRaw()
+                                            ok = decodeSem.withPermit {
+                                                val bmp = job.decode(raw)
+                                                try {
+                                                    writeStagedJpegAtomic(stage, out, bmp)
+                                                } finally {
+                                                    if (!bmp.isRecycled) bmp.recycle()
+                                                }
                                             }
-                                            if (!bmp.isRecycled) bmp.recycle()
-                                            ok = out.exists() && out.length() > 0
-                                        } catch (e: Exception) {
-                                            if (attempt < 3) kotlinx.coroutines.delay(300L * attempt)
+                                        } catch (e: Throwable) {
+                                            if (e is kotlinx.coroutines.CancellationException) throw e
+                                            if (e is OutOfMemoryError) System.gc()
+                                            if (attempt < 3) {
+                                                kotlinx.coroutines.delay(
+                                                    if (e is OutOfMemoryError) 600L * attempt
+                                                    else 300L * attempt)
+                                            }
                                         }
                                     }
                                     if (!ok) {
@@ -648,9 +733,11 @@ object DownloadManager {
                             }
                             if (!alreadyStaged) {
                                 val n = counter.incrementAndGet()
-                                withContext(Dispatchers.Main) { task.done = n }
-                                if (n % 10 == 0 || n == fetchers.size) {
-                                    DownloadService.update(appCtx)
+                                withContext(Dispatchers.Main) {
+                                    task.done = n
+                                    if (n % 10 == 0 || n == jobs.size) {
+                                        DownloadService.update(appCtx)
+                                    }
                                 }
                             }
                         }
@@ -670,18 +757,20 @@ object DownloadManager {
                 // re-downloading over a good copy, used to surface as
                 // 「无法打开这个文件」).
                 withContext(Dispatchers.Main) {
-                    task.phase = Phase.ASSEMBLING; task.done = 0; task.total = fetchers.size
+                    task.phase = Phase.ASSEMBLING; task.done = 0; task.total = jobs.size
+                    DownloadService.update(appCtx)
                 }
-                DownloadService.update(appCtx)
                 val safeTitle = task.title.replace(Regex("[\\\\/:*?\"<>|]"), "_").take(40)
                 val outFile = File(dir(appCtx), "${task.albumId}_$safeTitle.pdf")
                 val tmpFile = File(dir(appCtx), ".tmp-${task.albumId}.pdf")
-                val pageFiles = fetchers.indices.map { pageFile(stage, it) }
+                val pageFiles = jobs.indices.map { pageFile(stage, it) }
                 try {
                     writeJpegPagesToPdf(pageFiles, tmpFile) { assembled ->
-                        if (assembled % 10 == 0 || assembled == fetchers.size) {
-                            withContext(Dispatchers.Main) { task.done = assembled }
-                            DownloadService.update(appCtx)
+                        if (assembled % 10 == 0 || assembled == jobs.size) {
+                            withContext(Dispatchers.Main) {
+                                task.done = assembled
+                                DownloadService.update(appCtx)
+                            }
                         }
                     }
                 } catch (t: Throwable) {
@@ -699,25 +788,29 @@ object DownloadManager {
                 }
                 exportToDownloads(appCtx, outFile)
                 saveMeta(appCtx, outFile, task.albumId, task.title,
-                    source = task.source, cover = task.cover, pages = fetchers.size,
+                    source = task.source, cover = task.cover, pages = jobs.size,
                     category = task.category.ifEmpty {
                         if (task.source == "wnacg") "紳士漫畫" else ""
                     })
                 stage.deleteRecursively()
-                withContext(Dispatchers.Main) { task.state = State.DONE }
-                saveTasks()
+                withContext(Dispatchers.Main) {
+                    task.state = State.DONE
+                    saveTasks()
+                }
             } catch (e: Throwable) {
                 if (e is kotlinx.coroutines.CancellationException) throw e
                 // Staged pages stay on disk: tapping 继续 resumes from them.
                 withContext(Dispatchers.Main) {
                     task.error = e.message ?: e.javaClass.simpleName
                     task.state = State.FAILED
+                    saveTasks()
                 }
-                saveTasks()
             } finally {
-                if (tasks.none { it.state == State.RUNNING }) {
-                    DownloadService.stop(appCtx)
-                } else DownloadService.update(appCtx)
+                withContext(Dispatchers.Main + NonCancellable) {
+                    if (tasks.none { it.state == State.RUNNING }) {
+                        DownloadService.stop(appCtx)
+                    } else DownloadService.update(appCtx)
+                }
             }
         }
     }
@@ -770,8 +863,9 @@ object DownloadManager {
             for (i in 0 until pageCount) {
                 val imgFile = pageFiles[i]
                 val imgLen = imgFile.length()
-                if (!imgFile.isFile || imgLen <= 0L) {
-                    throw IllegalStateException("第 ${i + 1} 页图片缺失或损坏")
+                if (!isValidStagedJpeg(imgFile)) {
+                    imgFile.delete()
+                    throw IllegalStateException("第 ${i + 1} 页图片缺失或损坏，请点击重试重新下载")
                 }
                 bounds.outWidth = 0
                 bounds.outHeight = 0
@@ -779,7 +873,8 @@ object DownloadManager {
                 val w = bounds.outWidth
                 val h = bounds.outHeight
                 if (w <= 0 || h <= 0) {
-                    throw IllegalStateException("第 ${i + 1} 页图片尺寸读取失败")
+                    imgFile.delete()
+                    throw IllegalStateException("第 ${i + 1} 页图片尺寸读取失败，请点击重试重新下载")
                 }
                 val colorSpace = jpegColorSpace(imgFile)
 
@@ -820,7 +915,8 @@ object DownloadManager {
                         copied += n
                     }
                     if (copied != imgLen) {
-                        throw IllegalStateException("第 ${i + 1} 页写入长度不一致")
+                        imgFile.delete()
+                        throw IllegalStateException("第 ${i + 1} 页写入长度不一致，请点击重试重新下载")
                     }
                 }
                 writeAscii("\nendstream\nendobj\n")

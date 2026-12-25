@@ -978,7 +978,10 @@ fun DownloadsScreen(router: Router) {
             if (DownloadManager.tasks.isNotEmpty()) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("任务", fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-                    if (DownloadManager.tasks.any { it.state != DownloadManager.State.RUNNING }) {
+                    if (DownloadManager.tasks.any {
+                        it.state == DownloadManager.State.DONE ||
+                            it.state == DownloadManager.State.FAILED
+                    }) {
                         TextButton(onClick = { DownloadManager.clearFinished() }) {
                             Text("清除记录", color = Pink, fontSize = 13.sp)
                         }
@@ -1017,6 +1020,9 @@ fun DownloadsScreen(router: Router) {
                             TextButton(onClick = { DownloadManager.retry(context, t) }) {
                                 Text(if (t.state == DownloadManager.State.PAUSED) "继续" else "重试",
                                     color = Pink)
+                            }
+                            TextButton(onClick = { DownloadManager.discard(context, t) }) {
+                                Text("删除", color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                         }
                     }
