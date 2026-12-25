@@ -578,7 +578,7 @@ object DownloadManager {
             pages.map { (cid, f) ->
                 PageJob(
                     fetchRaw = { JmApi.fetchPhoto(cid, f) },
-                    decode = { raw -> Descramble.decode(raw as ByteArray, cid, f) },
+                    decode = { raw -> Descramble.decode(raw, cid, f) },
                 )
             }
         }
@@ -602,8 +602,8 @@ object DownloadManager {
         run(context, task) {
             WnacgClient.pageUrls(comic.aid).map { url ->
                 PageJob(
-                    fetchRaw = { Unit },
-                    decode = { WnacgClient.fetchPageBitmap(url) },
+                    fetchRaw = { WnacgClient.fetchPageBytes(url) },
+                    decode = { raw -> WnacgClient.decodePageBitmap(raw) },
                 )
             }
         }
@@ -649,8 +649,8 @@ object DownloadManager {
      *  keep 6 downloads in flight while capping simultaneous decoded bitmaps
      *  at 2 to prevent OOM on tall/high-res multi-volume series. */
     private class PageJob(
-        val fetchRaw: suspend () -> Any,
-        val decode: suspend (Any) -> Bitmap,
+        val fetchRaw: suspend () -> ByteArray,
+        val decode: (ByteArray) -> Bitmap,
     )
 
     /** Shared pipeline: resolve page jobs, stage each page atomically to a JPEG
