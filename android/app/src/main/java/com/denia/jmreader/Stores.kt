@@ -620,9 +620,13 @@ object Settings {
     private var prefs: SharedPreferences? = null
     var autoCheckIn by mutableStateOf(true)
         private set
-    var readerMode by mutableStateOf("scroll") // "scroll" | "page"
+    var readerMode by mutableStateOf("scroll") // online (JM + 紳士): "scroll" | "page"
         private set
     var readerRtl by mutableStateOf(false)
+        private set
+    var downloadedReaderMode by mutableStateOf("scroll") // downloaded PDF: "scroll" | "page"
+        private set
+    var downloadedReaderRtl by mutableStateOf(false)
         private set
     // In-reader window brightness, 0.05..1; -1 = never set, follow system.
     var readerBrightness by mutableFloatStateOf(-1f)
@@ -647,6 +651,11 @@ object Settings {
         autoCheckIn = p.getBoolean("autoCheckIn", true)
         readerMode = p.getString("readerMode", "scroll") ?: "scroll"
         readerRtl = p.getBoolean("readerRtl", false)
+        // First-time migration: inherit existing online preference until changed independently.
+        downloadedReaderMode = p.getString("downloadedReaderMode", null) ?: readerMode
+        downloadedReaderRtl = if (p.contains("downloadedReaderRtl")) {
+            p.getBoolean("downloadedReaderRtl", false)
+        } else readerRtl
         readerBrightness = p.getFloat("readerBrightness", -1f)
         recommendForYou = p.getBoolean("recommendForYou", false)
         novelMode = p.getString("novelMode", "scroll") ?: "scroll"
@@ -662,6 +671,8 @@ object Settings {
     fun updateNovelFontSize(v: Int) { novelFontSize = v; prefs?.edit()?.putInt("novelFontSize", v)?.apply() }
     fun updateReaderMode(v: String) { readerMode = v; prefs?.edit()?.putString("readerMode", v)?.apply() }
     fun updateReaderRtl(v: Boolean) { readerRtl = v; prefs?.edit()?.putBoolean("readerRtl", v)?.apply() }
+    fun updateDownloadedReaderMode(v: String) { downloadedReaderMode = v; prefs?.edit()?.putString("downloadedReaderMode", v)?.apply() }
+    fun updateDownloadedReaderRtl(v: Boolean) { downloadedReaderRtl = v; prefs?.edit()?.putBoolean("downloadedReaderRtl", v)?.apply() }
     fun updateReaderBrightness(v: Float) { readerBrightness = v; prefs?.edit()?.putFloat("readerBrightness", v)?.apply() }
     fun updateFavSortNewest(v: Boolean) { favSortNewest = v; prefs?.edit()?.putBoolean("favSortNewest", v)?.apply() }
     fun updateHomeSource(v: String) { homeSource = v; prefs?.edit()?.putString("homeSource", v)?.apply() }

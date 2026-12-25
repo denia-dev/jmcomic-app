@@ -211,6 +211,7 @@ fun ReaderScreen(dest: ReaderDest, router: Router) {
     // Immersive chrome: bars float over the content; hidden = system bars
     // hidden too. Back restores the bars before it pops (fork's pattern).
     var chromeVisible by remember { mutableStateOf(true) }
+    var showChapters by remember { mutableStateOf(false) }
     val view = LocalView.current
     val context = LocalContext.current
     LaunchedEffect(chromeVisible) {
@@ -227,7 +228,8 @@ fun ReaderScreen(dest: ReaderDest, router: Router) {
             }
         }
     }
-    BackHandler(enabled = !chromeVisible) { chromeVisible = true }
+    BackHandler(enabled = showChapters) { showChapters = false }
+    BackHandler(enabled = !showChapters && !chromeVisible) { chromeVisible = true }
     ReaderBrightnessEffect()
 
     // Pull-to-next-chapter transition state (scroll mode), mirroring iOS
@@ -442,13 +444,13 @@ fun ReaderScreen(dest: ReaderDest, router: Router) {
                         }
                     }
                     Row(Modifier.fillMaxSize()) {
-                        Box(Modifier.weight(0.3f).fillMaxHeight().pointerInput(chapterId) {
+                        Box(Modifier.weight(0.3f).fillMaxHeight().pointerInput(chapterId, rtl) {
                             detectTapGestures { stepPage(if (rtl) 1 else -1) }
                         })
                         Box(Modifier.weight(0.4f).fillMaxHeight().pointerInput(chapterId) {
                             detectTapGestures { chromeVisible = !chromeVisible }
                         })
-                        Box(Modifier.weight(0.3f).fillMaxHeight().pointerInput(chapterId) {
+                        Box(Modifier.weight(0.3f).fillMaxHeight().pointerInput(chapterId, rtl) {
                             detectTapGestures { stepPage(if (rtl) -1 else 1) }
                         })
                     }
@@ -540,7 +542,7 @@ fun ReaderScreen(dest: ReaderDest, router: Router) {
                 }
             }
 
-            // Bottom chrome (overlay): chapter stepping.
+            // Bottom chrome (overlay): chapter stepping + directory entry.
             AnimatedVisibility(
                 visible = chromeVisible,
                 enter = fadeIn() + slideInVertically { it },
@@ -552,8 +554,29 @@ fun ReaderScreen(dest: ReaderDest, router: Router) {
                         Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.75f)))
                     ).windowInsetsPadding(WindowInsets.navigationBars)
                 ) {
-                    ChapterNavRow(curIdx, series) { delta -> stepChapter(delta) }
+                    ChapterNavRow(
+                        curIdx = curIdx,
+                        series = series,
+                        onStep = { delta -> stepChapter(delta) },
+                        onOpenChapters = { showChapters = true }
+                    )
                 }
+            }
+
+            if (showChapters && series.size > 1) {
+                ReaderChapterSheet(
+                    title = "目录 · 共 ${series.size} 话",
+                    items = series.map { it.second to "" },
+                    currentIndex = curIdx,
+                    onSelect = { idx ->
+                        showChapters = false
+                        val targetId = series[idx].first
+                        if (targetId != chapterId) {
+                            cur = ReaderDest(targetId, cur.albumTitle, cur.albumId)
+                        }
+                    },
+                    onDismiss = { showChapters = false }
+                )
             }
         }
 
@@ -606,17 +629,121 @@ fun ReaderScreen(dest: ReaderDest, router: Router) {
 }
 
 @Composable
-private fun ChapterNavRow(curIdx: Int, series: List<Pair<String, String>>, onStep: (Int) -> Unit) {
-    Row(Modifier.fillMaxWidth().padding(18.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+private fun ChapterNavRow(
+    curIdx: Int,
+    series: List<Pair<String, String>>,
+    onStep: (Int) -> Unit,
+    onOpenChapters: () -> Unit,
+) {
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
         if (curIdx > 0) {
             OutlinedButton(onClick = { onStep(-1) }) { Text("上一章", color = Pink) }
-        } else Spacer(Modifier.width(1.dp))
+        } else Spacer(Modifier.width(72.dp))
+        if (series.size > 1) {
+            val pos = if (curIdx >= 0) "${curIdx + 1}/${series.size}" else "${series.size}话"
+            OutlinedButton(onClick = onOpenChapters) {
+                Text("目录 $pos", color = Color.White, fontSize = 13.sp)
+            }
+        }
         if (curIdx >= 0 && curIdx < series.size - 1) {
             Button(
                 onClick = { onStep(1) },
                 colors = ButtonDefaults.buttonColors(containerColor = Pink)
             ) {
                 Text("下一章", color = Color.White)
+            }
+        } else Spacer(Modifier.width(72.dp))
+    }
+}
+
+/** Shared dark bottom chapter directory sheet used by both the online reader
+ *  and the downloaded PDF viewer. */
+@Composable
+fun ReaderChapterSheet(
+    title: String,
+    items: List<Pair<String, String>>,
+    currentIndex: Int,
+    onSelect: (Int) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val sheetListState = rememberLazyListState(
+        initialFirstVisibleItemIndex = (currentIndex - 2).coerceAtLeast(0)
+    )
+    Box(
+        Modifier.fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.55f))
+            .clickable { onDismiss() }
+    ) {
+        Surface(
+            shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
+            color = Color(0xFF1A1A20),
+            modifier = Modifier.align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .clickable(enabled = false) {}
+        ) {
+            Column(
+                Modifier.fillMaxWidth()
+                    .windowInsetsPadding(WindowInsets.navigationBars)
+                    .padding(bottom = 12.dp)
+            ) {
+                Row(
+                    Modifier.fillMaxWidth().padding(start = 18.dp, end = 8.dp, top = 12.dp, bottom = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        title, fontSize = 15.sp, fontWeight = FontWeight.Bold,
+                        color = Color.White, modifier = Modifier.weight(1f)
+                    )
+                    TextButton(onClick = onDismiss) { Text("关闭", color = Pink, fontSize = 13.sp) }
+                }
+                HorizontalDivider(thickness = 0.5.dp, color = Color.White.copy(alpha = 0.12f))
+                LazyColumn(
+                    state = sheetListState,
+                    modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp)
+                ) {
+                    itemsIndexed(items) { idx, (label, subtitle) ->
+                        val isCurrent = idx == currentIndex
+                        Row(
+                            Modifier.fillMaxWidth()
+                                .clickable { onSelect(idx) }
+                                .padding(horizontal = 18.dp, vertical = 13.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                label,
+                                fontSize = 14.sp,
+                                fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal,
+                                color = if (isCurrent) Pink else Color.White,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (subtitle.isNotEmpty()) {
+                                Spacer(Modifier.width(10.dp))
+                                Text(
+                                    subtitle,
+                                    fontSize = 12.sp,
+                                    color = if (isCurrent) Pink.copy(alpha = 0.85f)
+                                    else Color.White.copy(alpha = 0.55f)
+                                )
+                            } else if (isCurrent) {
+                                Spacer(Modifier.width(10.dp))
+                                Text("当前", fontSize = 12.sp, color = Pink)
+                            }
+                        }
+                        if (idx < items.lastIndex) {
+                            HorizontalDivider(
+                                modifier = Modifier.padding(horizontal = 18.dp),
+                                thickness = 0.5.dp,
+                                color = Color.White.copy(alpha = 0.08f)
+                            )
+                        }
+                    }
+                }
             }
         }
     }

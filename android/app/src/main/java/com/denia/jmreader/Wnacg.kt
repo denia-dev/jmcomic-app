@@ -196,17 +196,32 @@ object WnacgStore {
 // MARK: client (HTML scraping)
 
 object WnacgClient {
-    private const val BASE = "https://www.wnacg.com"
+    private val MIRRORS = listOf(
+        "https://www.wnacg.com",
+        "https://www.wnacg.org",
+        "https://www.wnacg.ru",
+        "https://www.wn01.cc",
+        "https://www.wn02.cc",
+    )
+    @Volatile private var activeBase: String = MIRRORS.first()
     private const val UA =
         "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15"
 
     private val client = OkHttpClient.Builder()
-        .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(25, TimeUnit.SECONDS)
+        .connectTimeout(6, TimeUnit.SECONDS)
+        .readTimeout(10, TimeUnit.SECONDS)
+        .callTimeout(12, TimeUnit.SECONDS)
         .build()
 
-    private suspend fun fetch(url: String, referer: String? = null,
-                              callTimeoutSec: Long = 0): String =
+    fun currentBase(): String = activeBase
+
+    private fun orderedMirrors(): List<String> {
+        val cur = activeBase
+        return listOf(cur) + MIRRORS.filter { it != cur }
+    }
+
+    private suspend fun fetchOnce(url: String, referer: String? = null,
+                                  callTimeoutSec: Long = 0): String =
         withContext(Dispatchers.IO) {
             val b = Request.Builder().url(url).header("User-Agent", UA)
             if (referer != null) b.header("Referer", referer)
@@ -218,47 +233,89 @@ object WnacgClient {
             }
         }
 
+    /** Try the active mirror first, then fall back across [MIRRORS] with
+     *  short timeouts and optional validation (e.g. rejecting WAF/empty HTML). */
+    private suspend fun fetchPath(
+        path: String,
+        refererPath: String? = null,
+        callTimeoutSec: Long = 10,
+        attemptsPerMirror: Int = 1,
+        validate: ((String) -> Boolean)? = null,
+    ): String {
+        val normPath = if (path.startsWith("/")) path else "/$path"
+        var lastError: Throwable? = null
+        for (base in orderedMirrors()) {
+            val url = base + normPath
+            val ref = refererPath?.let { base + (if (it.startsWith("/")) it else "/$it") }
+            for (attempt in 1..attemptsPerMirror) {
+                try {
+                    val body = fetchOnce(url, referer = ref, callTimeoutSec = callTimeoutSec)
+                    if (validate != null && !validate(body)) {
+                        throw Exception("镜像返回异常页面")
+                    }
+                    activeBase = base
+                    return body
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    lastError = e
+                    if (attempt < attemptsPerMirror) delay(250L * attempt)
+                }
+            }
+        }
+        throw (lastError ?: Exception("紳士源请求失败"))
+    }
+
     suspend fun latest(page: Int): List<WnacgComic> =
-        parseList(fetch("$BASE/albums-index-page-$page.html"))
+        parseList(fetchPath("/albums-index-page-$page.html"))
 
     suspend fun ranking(page: Int): List<WnacgComic> {
         val suffix = if (page > 1) "-page-$page" else ""
-        return parseList(fetch("$BASE/albums-favorite_ranking$suffix.html"))
+        return parseList(fetchPath("/albums-favorite_ranking$suffix.html"))
     }
 
     suspend fun category(cateId: Int, page: Int): List<WnacgComic> {
         val suffix = if (page > 1) "-page-$page" else ""
-        return parseList(fetch("$BASE/albums-index-cate-$cateId$suffix.html"))
+        return parseList(fetchPath("/albums-index-cate-$cateId$suffix.html"))
     }
 
     suspend fun tag(path: String, page: Int): List<WnacgComic> {
         var p = path
         if (page > 1 && p.endsWith(".html")) p = p.dropLast(5) + "-page-$page.html"
-        return parseList(fetch(BASE + p))
+        return parseList(fetchPath(p))
     }
 
     suspend fun search(keyword: String, page: Int): List<WnacgComic> {
         val q = URLEncoder.encode(keyword, "UTF-8")
-        var url = "$BASE/search/?q=$q"
-        if (page > 1) url += "&p=$page"
-        return parseList(fetch(url, callTimeoutSec = 15))
+        var path = "/search/?q=$q"
+        if (page > 1) path += "&p=$page"
+        return parseList(fetchPath(path, callTimeoutSec = 10))
     }
 
     suspend fun detail(aid: String): WnacgDetailInfo =
-        parseDetail(fetch("$BASE/photos-index-aid-$aid.html"))
+        parseDetail(fetchPath("/photos-index-aid-$aid.html"))
 
-    suspend fun pageUrls(aid: String): List<String> {
-        val html = fetch("$BASE/photos-item-aid-$aid.html",
-            referer = "$BASE/photos-slide-aid-$aid.html")
+    private fun extractPageUrls(html: String): List<String> {
         // mReader.initData({"page_url":["http://img5.qy0.ru/...?verify=...", ...]})
         val start = html.indexOf("\"page_url\"")
-        if (start < 0) throw Exception("页图解析失败")
+        if (start < 0) return emptyList()
         val tail = html.substring(start)
-        val urls = Regex("""https?:\\?/\\?/[^"\\]+""").findAll(tail).map { m ->
+        return Regex("""https?:\\?/\\?/[^"\\]+""").findAll(tail).map { m ->
             var s = m.value.replace("\\/", "/")
             if (s.startsWith("http://")) s = "https://" + s.substring(7)
             s
         }.toList()
+    }
+
+    suspend fun pageUrls(aid: String): List<String> {
+        val html = fetchPath(
+            path = "/photos-item-aid-$aid.html",
+            refererPath = "/photos-slide-aid-$aid.html",
+            callTimeoutSec = 10,
+            attemptsPerMirror = 2,
+            validate = { extractPageUrls(it).isNotEmpty() },
+        )
+        val urls = extractPageUrls(html)
         if (urls.isEmpty()) throw Exception("页图解析失败")
         return urls
     }
@@ -266,14 +323,25 @@ object WnacgClient {
     /** Fetch raw page image bytes without decoding, so download pipelines can
      *  run network fetches at higher concurrency than bitmap decoding. */
     suspend fun fetchPageBytes(url: String): ByteArray = withContext(Dispatchers.IO) {
-        val req = Request.Builder().url(url)
-            .header("User-Agent", UA)
-            .header("Referer", "$BASE/")
-            .build()
-        client.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) throw Exception("请求失败 ${resp.code}")
-            resp.body?.bytes() ?: throw Exception("空响应")
+        var lastError: Throwable? = null
+        for (attempt in 1..2) {
+            try {
+                val req = Request.Builder().url(url)
+                    .header("User-Agent", UA)
+                    .header("Referer", "$activeBase/")
+                    .build()
+                return@withContext client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) throw Exception("请求失败 ${resp.code}")
+                    resp.body?.bytes() ?: throw Exception("空响应")
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                lastError = e
+                if (attempt < 2) delay(250L)
+            }
         }
+        throw (lastError ?: Exception("图片加载失败"))
     }
 
     /** Decode raw 紳士 page bytes (plain webp/jpeg, no JM scrambling) 1:1. */
@@ -366,7 +434,7 @@ private fun wnacgImageRequest(url: String, retryTick: Int = 0): ImageRequest {
                     diskCachePolicy(CachePolicy.DISABLED)
                 }
             }
-            .addHeader("Referer", "https://www.wnacg.com/")
+            .addHeader("Referer", "${WnacgClient.currentBase()}/")
             .addHeader("User-Agent",
                 "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15")
             .crossfade(true)

@@ -9,6 +9,8 @@ import android.os.Build
 import android.provider.MediaStore
 import android.content.Intent
 import android.net.Uri
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
@@ -27,6 +29,7 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -37,14 +40,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
 import androidx.compose.ui.platform.LocalContext
-import coil.ImageLoader
-import coil.compose.AsyncImage
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
@@ -57,6 +61,7 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
 val Pink = Color(0xFFFF2E88)
@@ -138,40 +143,82 @@ class Router {
 }
 
 // ---------- shared bits ----------
-/** Cover loader on the fast-fail image client, so a dead front host
- *  errors in seconds and CoverImage can walk to the next pool host. */
-private var coverImageLoader: ImageLoader? = null
+/** Cover cache backed by JmApi.fetchCover (1.5s hedged multi-host racing +
+ *  cooldown), with in-memory LRU and lightweight disk cache in cacheDir. */
+private object CoverCache {
+    private val mem = object : LinkedHashMap<String, Bitmap>(128, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Bitmap>): Boolean = size > 120
+    }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val inFlight = ConcurrentHashMap<String, Deferred<Bitmap?>>()
 
-@Composable
-private fun rememberCoverLoader(): ImageLoader {
-    val context = LocalContext.current
-    return remember {
-        coverImageLoader ?: ImageLoader.Builder(context.applicationContext)
-            .okHttpClient(JmApi.imgClient)
-            .build()
-            .also { coverImageLoader = it }
+    @Synchronized fun get(id: String): Bitmap? = mem[id]
+    @Synchronized private fun put(id: String, bmp: Bitmap) { mem[id] = bmp }
+
+    private fun diskFile(context: Context, id: String): File {
+        val dir = File(context.cacheDir, "jm_covers").apply { mkdirs() }
+        val safe = id.replace(Regex("[^A-Za-z0-9_-]"), "_")
+        return File(dir, "$safe.jpg")
+    }
+
+    suspend fun getOrLoad(context: Context, id: String): Bitmap? {
+        if (id.isEmpty()) return null
+        get(id)?.let { return it }
+        val appCtx = context.applicationContext
+        val deferred = inFlight.computeIfAbsent(id) {
+            scope.async {
+                try {
+                    val f = diskFile(appCtx, id)
+                    val cachedBytes = if (f.isFile && f.length() > 0L) {
+                        runCatching { f.readBytes() }.getOrNull()
+                    } else null
+                    val bytes = cachedBytes ?: JmApi.fetchCover(id).also { raw ->
+                        runCatching {
+                            val tmp = File(f.parentFile, ".${f.name}.tmp")
+                            tmp.writeBytes(raw)
+                            if (!tmp.renameTo(f)) {
+                                tmp.copyTo(f, overwrite = true)
+                                tmp.delete()
+                            }
+                        }
+                    }
+                    val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                    if (bmp != null) put(id, bmp)
+                    else if (cachedBytes != null) f.delete()
+                    bmp
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    null
+                } finally {
+                    inFlight.remove(id)
+                }
+            }
+        }
+        return deferred.await()
     }
 }
 
 @Composable
 fun CoverImage(id: String, modifier: Modifier = Modifier, backdrop: Boolean = false) {
-    // Walk the image-host pool on failure instead of dying with the front
-    // host; the host that answers gets promoted for every later image.
-    val hosts = Lines.orderedImgHosts()
-    var idx by remember(id) { mutableStateOf(0) }
-    val host = hosts.getOrNull(idx) ?: JmApi.imgHost
-    AsyncImage(
-        model = "https://$host/media/albums/${id}_3x4.jpg",
-        imageLoader = rememberCoverLoader(),
-        contentDescription = null,
-        contentScale = ContentScale.Crop,
-        onSuccess = { Lines.promoteImgHost(host) },
-        onError = { if (idx < hosts.size - 1) idx++ },
-        // Backdrop mode (detail header): caller sizes it, blurred fill
-        // behind the centered cover, no fixed aspect or corner clip.
-        modifier = if (backdrop) modifier.blur(24.dp)
-            else modifier.aspectRatio(3f / 4f).clip(RoundedCornerShape(10.dp))
-    )
+    val context = LocalContext.current
+    var bmp by remember(id) { mutableStateOf(CoverCache.get(id)) }
+    LaunchedEffect(id) {
+        if (bmp == null) bmp = CoverCache.getOrLoad(context, id)
+    }
+    val boxMod = if (backdrop) modifier.blur(24.dp)
+        else modifier.aspectRatio(3f / 4f).clip(RoundedCornerShape(10.dp))
+    val b = bmp
+    if (b != null) {
+        Image(
+            bitmap = b.asImageBitmap(),
+            contentDescription = null,
+            contentScale = ContentScale.Crop,
+            modifier = boxMod
+        )
+    } else {
+        Box(boxMod.background(MaterialTheme.colorScheme.surfaceVariant))
+    }
 }
 
 /** Pink 「紳士」 capsule badge overlaid on 紳士 covers (iOS build 109
@@ -340,12 +387,27 @@ object DownloadManager {
     fun coverOf(context: Context, file: File): String =
         metaObj(context, file)?.optString("cover") ?: ""
 
+    data class ChapterMark(val title: String, val startPage: Int, val pageCount: Int)
+
+    fun chaptersOf(context: Context, file: File): List<ChapterMark> {
+        val arr = metaObj(context, file)?.optJSONArray("chapters") ?: return emptyList()
+        val out = mutableListOf<ChapterMark>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val t = o.optString("t").trim()
+            val p = o.optInt("p", -1)
+            val c = o.optInt("c", 0)
+            if (t.isNotEmpty() && p >= 0) out.add(ChapterMark(t, p, c))
+        }
+        return if (out.size > 1) out else emptyList()
+    }
+
     fun pagesOf(context: Context, file: File): Int =
         metaObj(context, file)?.optInt("pages") ?: 0
 
     fun saveMeta(context: Context, file: File, albumId: String, title: String,
                  source: String = "jm", cover: String = "", pages: Int = 0,
-                 category: String = "") {
+                 category: String = "", chapters: List<ChapterMark> = emptyList()) {
         val obj = metaObj(context, file) ?: JSONObject()
         obj.put("albumId", albumId)
         obj.put("title", title)
@@ -354,6 +416,18 @@ object DownloadManager {
         if (pages > 0) obj.put("pages", pages)
         if (category.isNotEmpty() && obj.optString("category").isEmpty()) {
             obj.put("category", category)
+        }
+        if (chapters.size > 1) {
+            val arr = org.json.JSONArray()
+            chapters.forEach { ch ->
+                arr.put(JSONObject()
+                    .put("t", ch.title)
+                    .put("p", ch.startPage)
+                    .put("c", ch.pageCount))
+            }
+            obj.put("chapters", arr)
+        } else {
+            obj.remove("chapters")
         }
         meta(context).edit().putString(file.name, obj.toString()).apply()
     }
@@ -572,15 +646,20 @@ object DownloadManager {
                     "解析失败：${failedChapters.size} 章拉不到（$shown$more），检查网络后重试")
             }
             val pages = mutableListOf<Pair<String, String>>()
+            val chapterMarks = mutableListOf<ChapterMark>()
             chapters.zip(chapterImages).forEach { (ref, files) ->
-                files.forEach { pages.add(ref.first to it) }
+                if (files.isNotEmpty()) {
+                    chapterMarks.add(ChapterMark(ref.second, pages.size, files.size))
+                    files.forEach { pages.add(ref.first to it) }
+                }
             }
-            pages.map { (cid, f) ->
+            val jobs = pages.map { (cid, f) ->
                 PageJob(
                     fetchRaw = { JmApi.fetchPhoto(cid, f) },
                     decode = { raw -> Descramble.decode(raw, cid, f) },
                 )
             }
+            ResolvedBook(jobs, if (chapterMarks.size > 1) chapterMarks else emptyList())
         }
         return "started"
     }
@@ -600,12 +679,13 @@ object DownloadManager {
         val task = existing ?: Task(null, comic, category, State.RUNNING, 0, 0)
             .also { tasks.add(0, it) }
         run(context, task) {
-            WnacgClient.pageUrls(comic.aid).map { url ->
+            val jobs = WnacgClient.pageUrls(comic.aid).map { url ->
                 PageJob(
                     fetchRaw = { WnacgClient.fetchPageBytes(url) },
                     decode = { raw -> WnacgClient.decodePageBitmap(raw) },
                 )
             }
+            ResolvedBook(jobs)
         }
         return "started"
     }
@@ -653,6 +733,11 @@ object DownloadManager {
         val decode: (ByteArray) -> Bitmap,
     )
 
+    private data class ResolvedBook(
+        val jobs: List<PageJob>,
+        val chapters: List<ChapterMark> = emptyList(),
+    )
+
     /** Shared pipeline: resolve page jobs, stage each page atomically to a JPEG
      *  on disk (6-way in-flight download, 2-way decode/compress, 3 attempts per
      *  page; valid pages already on disk are skipped so a retry resumes), then
@@ -660,7 +745,7 @@ object DownloadManager {
      *  fails the whole job with an explicit missing-page report — never a
      *  silently incomplete PDF marked done (iOS build 108 semantics). */
     private fun run(context: Context, task: Task,
-                    resolve: suspend () -> List<PageJob>) {
+                    resolve: suspend () -> ResolvedBook) {
         task.state = State.RUNNING
         task.phase = Phase.RESOLVING
         task.done = 0
@@ -675,7 +760,8 @@ object DownloadManager {
         DownloadService.start(appCtx)
         scope.launch {
             try {
-                val jobs = resolve()
+                val book = resolve()
+                val jobs = book.jobs
                 if (jobs.isEmpty()) throw IllegalStateException("没有可下载的页面")
                 val stage = stagingDir(appCtx, task.albumId)
                 cleanTempStageFiles(stage)
@@ -765,7 +851,7 @@ object DownloadManager {
                 val tmpFile = File(dir(appCtx), ".tmp-${task.albumId}.pdf")
                 val pageFiles = jobs.indices.map { pageFile(stage, it) }
                 try {
-                    writeJpegPagesToPdf(pageFiles, tmpFile) { assembled ->
+                    writeJpegPagesToPdf(pageFiles, tmpFile, book.chapters) { assembled ->
                         if (assembled % 10 == 0 || assembled == jobs.size) {
                             withContext(Dispatchers.Main) {
                                 task.done = assembled
@@ -791,7 +877,8 @@ object DownloadManager {
                     source = task.source, cover = task.cover, pages = jobs.size,
                     category = task.category.ifEmpty {
                         if (task.source == "wnacg") "紳士漫畫" else ""
-                    })
+                    },
+                    chapters = book.chapters)
                 stage.deleteRecursively()
                 withContext(Dispatchers.Main) {
                     task.state = State.DONE
@@ -815,17 +902,36 @@ object DownloadManager {
         }
     }
 
+    private fun pdfUtf16BeHex(s: String): String {
+        val bytes = s.toByteArray(Charsets.UTF_16BE)
+        val sb = StringBuilder(4 + bytes.size * 2)
+        sb.append("FEFF")
+        val hex = "0123456789ABCDEF"
+        for (b in bytes) {
+            val v = b.toInt() and 0xFF
+            sb.append(hex[v ushr 4]).append(hex[v and 0x0F])
+        }
+        return sb.toString()
+    }
+
     /** Stream staged JPEG files straight into a PDF 1.4 file via /DCTDecode
      *  without decoding bitmaps or buffering pages in native RAM. Keeps
      *  memory constant (< 2 MB even for 1000+ page series) and avoids
-     *  Skia PdfDocument's 10-30x Flate re-compression bloat. */
+     *  Skia PdfDocument's 10-30x Flate re-compression bloat. Embeds PDF
+     *  /Outlines chapter bookmarks when [chapters] has more than one entry. */
     private suspend fun writeJpegPagesToPdf(
         pageFiles: List<File>,
         outFile: File,
+        chapters: List<ChapterMark> = emptyList(),
         onProgress: suspend (Int) -> Unit,
     ) {
         val pageCount = pageFiles.size
-        val totalObjs = 2 + pageCount * 3
+        val validChapters = if (chapters.size > 1) {
+            chapters.filter { it.startPage in 0 until pageCount }
+        } else emptyList()
+        val hasOutlines = validChapters.size > 1
+        val outlineRootObj = 3 + pageCount * 3
+        val totalObjs = 2 + pageCount * 3 + if (hasOutlines) 1 + validChapters.size else 0
         val offsets = LongArray(totalObjs + 1)
         var pos = 0L
 
@@ -845,7 +951,11 @@ object DownloadManager {
 
             // Obj 1: Catalog
             offsets[1] = pos
-            writeAscii("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+            if (hasOutlines) {
+                writeAscii("1 0 obj\n<< /Type /Catalog /Pages 2 0 R /Outlines $outlineRootObj 0 R >>\nendobj\n")
+            } else {
+                writeAscii("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+            }
 
             // Obj 2: Pages tree (page objects are 3, 6, 9, ...)
             offsets[2] = pos
@@ -922,6 +1032,28 @@ object DownloadManager {
                 writeAscii("\nendstream\nendobj\n")
 
                 onProgress(i + 1)
+            }
+
+            if (hasOutlines) {
+                val firstItem = outlineRootObj + 1
+                val lastItem = outlineRootObj + validChapters.size
+                offsets[outlineRootObj] = pos
+                writeAscii(
+                    "$outlineRootObj 0 obj\n" +
+                        "<< /Type /Outlines /First $firstItem 0 R /Last $lastItem 0 R /Count ${validChapters.size} >>\nendobj\n"
+                )
+                validChapters.forEachIndexed { idx, ch ->
+                    val objId = outlineRootObj + 1 + idx
+                    val pageObj = 3 + ch.startPage * 3
+                    val titleHex = pdfUtf16BeHex(ch.title)
+                    val prevPart = if (idx > 0) " /Prev ${objId - 1} 0 R" else ""
+                    val nextPart = if (idx < validChapters.lastIndex) " /Next ${objId + 1} 0 R" else ""
+                    offsets[objId] = pos
+                    writeAscii(
+                        "$objId 0 obj\n" +
+                            "<< /Title <$titleHex> /Parent $outlineRootObj 0 R$prevPart$nextPart /Dest [$pageObj 0 R /Fit] >>\nendobj\n"
+                    )
+                }
             }
 
             // Cross-reference table (strict 20-byte entries)

@@ -81,11 +81,12 @@ fun SettingsScreen(router: Router, account: AccountStore) {
             Spacer(Modifier.height(10.dp))
             IosCard(radius = 16.dp, modifier = Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(16.dp)) {
-                    Text("阅读模式", fontSize = 16.sp)
-                    Text("在线与下载阅读通用", fontSize = 12.sp,
+                    val readerModes = listOf("scroll" to "上下滚动", "page" to "左右翻页")
+                    val flipDirs = listOf(false to "从左往右", true to "从右往左")
+                    Text("在线阅读", fontSize = 16.sp)
+                    Text("JM 与紳士在线阅读", fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Spacer(Modifier.height(10.dp))
-                    val readerModes = listOf("scroll" to "上下滚动", "page" to "左右翻页")
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         readerModes.forEach { (value, label) ->
                             val sel = Settings.readerMode == value
@@ -99,6 +100,69 @@ fun SettingsScreen(router: Router, account: AccountStore) {
                                 Text(label, fontSize = 13.sp,
                                     color = if (sel) Color.White else MaterialTheme.colorScheme.onSurface,
                                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp))
+                            }
+                        }
+                    }
+                    if (Settings.readerMode == "page") {
+                        Spacer(Modifier.height(8.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            flipDirs.forEach { (isRtl, label) ->
+                                val sel = Settings.readerRtl == isRtl
+                                Surface(
+                                    shape = RoundedCornerShape(50),
+                                    color = if (sel) Pink else MaterialTheme.colorScheme.surface,
+                                    border = if (sel) null else androidx.compose.foundation.BorderStroke(
+                                        1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                    modifier = Modifier.clickable { Settings.updateReaderRtl(isRtl) }
+                                ) {
+                                    Text(label, fontSize = 13.sp,
+                                        color = if (sel) Color.White else MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp))
+                                }
+                            }
+                        }
+                    }
+                    HorizontalDivider(
+                        modifier = Modifier.padding(vertical = 14.dp),
+                        thickness = 0.5.dp,
+                        color = MaterialTheme.colorScheme.outlineVariant
+                    )
+                    Text("已下载阅读", fontSize = 16.sp)
+                    Text("本地已下载 PDF 独立设置", fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Spacer(Modifier.height(10.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        readerModes.forEach { (value, label) ->
+                            val sel = Settings.downloadedReaderMode == value
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = if (sel) Pink else MaterialTheme.colorScheme.surface,
+                                border = if (sel) null else androidx.compose.foundation.BorderStroke(
+                                    1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                modifier = Modifier.clickable { Settings.updateDownloadedReaderMode(value) }
+                            ) {
+                                Text(label, fontSize = 13.sp,
+                                    color = if (sel) Color.White else MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp))
+                            }
+                        }
+                    }
+                    if (Settings.downloadedReaderMode == "page") {
+                        Spacer(Modifier.height(8.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            flipDirs.forEach { (isRtl, label) ->
+                                val sel = Settings.downloadedReaderRtl == isRtl
+                                Surface(
+                                    shape = RoundedCornerShape(50),
+                                    color = if (sel) Pink else MaterialTheme.colorScheme.surface,
+                                    border = if (sel) null else androidx.compose.foundation.BorderStroke(
+                                        1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                    modifier = Modifier.clickable { Settings.updateDownloadedReaderRtl(isRtl) }
+                                ) {
+                                    Text(label, fontSize = 13.sp,
+                                        color = if (sel) Color.White else MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp))
+                                }
                             }
                         }
                     }

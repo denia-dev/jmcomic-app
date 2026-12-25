@@ -99,23 +99,37 @@ private fun pdfDisplayTitle(file: File): String {
  *  restores the chrome before it pops. */
 @Composable
 fun PdfViewerScreen(file: File, onBack: () -> Unit) {
+    val context = LocalContext.current
     val fd = remember(file) {
         runCatching { ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY) }.getOrNull()
     }
     val renderer = remember(fd) { fd?.let { runCatching { PdfRenderer(it) }.getOrNull() } }
     val mutex = remember(renderer) { Mutex() }
     val pageCount = renderer?.pageCount ?: 0
+    val chapters = remember(file, pageCount) {
+        DownloadManager.chaptersOf(context, file)
+            .filter { it.startPage in 0 until pageCount }
+            .let { if (it.size > 1) it else emptyList() }
+    }
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
     var chromeVisible by remember(file) { mutableStateOf(true) }
+    var showChapters by remember(file) { mutableStateOf(false) }
     var sliderValue by remember(file) { mutableFloatStateOf(0f) }
     var sliderDragging by remember(file) { mutableStateOf(false) }
-    var mode by remember(file) { mutableStateOf(Settings.readerMode) }
+    var mode by remember(file) { mutableStateOf(Settings.downloadedReaderMode) }
+    var rtl by remember(file) { mutableStateOf(Settings.downloadedReaderRtl) }
     val pagerState = rememberPagerState(pageCount = { maxOf(1, pageCount) })
     val currentPage by remember(pageCount, mode) {
         derivedStateOf {
             if (mode == "page") pagerState.currentPage.coerceIn(0, maxOf(0, pageCount - 1))
             else listState.firstVisibleItemIndex.coerceIn(0, maxOf(0, pageCount - 1))
+        }
+    }
+    val curChapterIdx by remember(chapters, currentPage) {
+        derivedStateOf {
+            if (chapters.isEmpty()) -1
+            else chapters.indexOfLast { it.startPage <= currentPage }.coerceAtLeast(0)
         }
     }
 
@@ -126,7 +140,6 @@ fun PdfViewerScreen(file: File, onBack: () -> Unit) {
     }
 
     val view = LocalView.current
-    val context = LocalContext.current
     LaunchedEffect(chromeVisible) {
         val window = context.pdfFindActivity()?.window ?: return@LaunchedEffect
         val controller = WindowInsetsControllerCompat(window, view)
@@ -145,7 +158,8 @@ fun PdfViewerScreen(file: File, onBack: () -> Unit) {
             }
         }
     }
-    BackHandler(enabled = !chromeVisible) { chromeVisible = true }
+    BackHandler(enabled = showChapters) { showChapters = false }
+    BackHandler(enabled = !showChapters && !chromeVisible) { chromeVisible = true }
     ReaderBrightnessEffect()
 
     Box(Modifier.fillMaxSize().background(Color.Black)) {
@@ -167,7 +181,7 @@ fun PdfViewerScreen(file: File, onBack: () -> Unit) {
                 Box(Modifier.fillMaxSize()) {
                     HorizontalPager(
                         state = pagerState,
-                        reverseLayout = Settings.readerRtl,
+                        reverseLayout = rtl,
                         modifier = Modifier.fillMaxSize()
                     ) { idx ->
                         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -175,10 +189,10 @@ fun PdfViewerScreen(file: File, onBack: () -> Unit) {
                         }
                     }
                     Row(Modifier.fillMaxSize()) {
-                        Box(Modifier.weight(0.3f).fillMaxHeight().pointerInput(file) {
+                        Box(Modifier.weight(0.3f).fillMaxHeight().pointerInput(file, rtl) {
                             detectTapGestures {
                                 val t = (pagerState.currentPage +
-                                    if (Settings.readerRtl) 1 else -1)
+                                    if (rtl) 1 else -1)
                                     .coerceIn(0, maxOf(0, pageCount - 1))
                                 scope.launch { pagerState.animateScrollToPage(t) }
                             }
@@ -186,10 +200,10 @@ fun PdfViewerScreen(file: File, onBack: () -> Unit) {
                         Box(Modifier.weight(0.4f).fillMaxHeight().pointerInput(file) {
                             detectTapGestures { chromeVisible = !chromeVisible }
                         })
-                        Box(Modifier.weight(0.3f).fillMaxHeight().pointerInput(file) {
+                        Box(Modifier.weight(0.3f).fillMaxHeight().pointerInput(file, rtl) {
                             detectTapGestures {
                                 val t = (pagerState.currentPage +
-                                    if (Settings.readerRtl) -1 else 1)
+                                    if (rtl) -1 else 1)
                                     .coerceIn(0, maxOf(0, pageCount - 1))
                                 scope.launch { pagerState.animateScrollToPage(t) }
                             }
@@ -218,7 +232,7 @@ fun PdfViewerScreen(file: File, onBack: () -> Unit) {
             }
         }
 
-        // Top chrome (overlay): back / title / page count.
+        // Top chrome (overlay): back / title / page count / controls.
         AnimatedVisibility(
             visible = chromeVisible,
             enter = fadeIn() + slideInVertically { -it },
@@ -238,12 +252,20 @@ fun PdfViewerScreen(file: File, onBack: () -> Unit) {
                 TextButton(onClick = onBack) {
                     Text("‹ 返回", color = Pink, fontSize = 15.sp)
                 }
-                Text(
-                    pdfDisplayTitle(file), fontSize = 14.sp,
-                    fontWeight = FontWeight.Bold, color = Color.White,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        pdfDisplayTitle(file), fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold, color = Color.White,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis
+                    )
+                    if (curChapterIdx in chapters.indices) {
+                        Text(
+                            chapters[curChapterIdx].title, fontSize = 11.sp,
+                            color = Color.White.copy(alpha = 0.65f),
+                            maxLines = 1, overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
                 if (pageCount > 0) {
                     Text(
                         "${currentPage + 1} / $pageCount", fontSize = 12.sp,
@@ -259,7 +281,7 @@ fun PdfViewerScreen(file: File, onBack: () -> Unit) {
                 TextButton(onClick = {
                     val target = currentPage
                     mode = if (mode == "page") "scroll" else "page"
-                    Settings.updateReaderMode(mode)
+                    Settings.updateDownloadedReaderMode(mode)
                     scope.launch {
                         if (mode == "page") pagerState.scrollToPage(target)
                         else listState.scrollToItem(target)
@@ -268,6 +290,23 @@ fun PdfViewerScreen(file: File, onBack: () -> Unit) {
                     Text(
                         if (mode == "page") "翻页模式 · 切回滚动" else "滚动模式 · 切到翻页",
                         color = Pink, fontSize = 12.sp)
+                }
+                if (chapters.size > 1) {
+                    TextButton(onClick = { showChapters = true }) {
+                        Text("目录", color = Pink, fontSize = 12.sp)
+                    }
+                }
+                Spacer(Modifier.weight(1f))
+                if (mode == "page") {
+                    TextButton(onClick = {
+                        rtl = !rtl
+                        Settings.updateDownloadedReaderRtl(rtl)
+                    }) {
+                        Text(
+                            if (rtl) "方向：从右往左" else "方向：从左往右",
+                            color = Pink, fontSize = 12.sp
+                        )
+                    }
                 }
             }
             }
@@ -312,6 +351,31 @@ fun PdfViewerScreen(file: File, onBack: () -> Unit) {
                     modifier = Modifier.weight(1f)
                 )
             }
+        }
+
+        if (showChapters && chapters.size > 1) {
+            ReaderChapterSheet(
+                title = "目录 · 共 ${chapters.size} 话",
+                items = chapters.mapIndexed { idx, ch ->
+                    val start = ch.startPage + 1
+                    val end = if (ch.pageCount > 0) {
+                        (ch.startPage + ch.pageCount).coerceAtMost(pageCount)
+                    } else if (idx < chapters.lastIndex) {
+                        chapters[idx + 1].startPage
+                    } else pageCount
+                    ch.title to "第 $start-$end 页"
+                },
+                currentIndex = curChapterIdx,
+                onSelect = { idx ->
+                    showChapters = false
+                    val target = chapters[idx].startPage.coerceIn(0, maxOf(0, pageCount - 1))
+                    scope.launch {
+                        if (mode == "page") pagerState.scrollToPage(target)
+                        else listState.scrollToItem(target)
+                    }
+                },
+                onDismiss = { showChapters = false }
+            )
         }
     }
 }
