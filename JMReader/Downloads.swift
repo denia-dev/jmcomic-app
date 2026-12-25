@@ -51,6 +51,14 @@ enum PdfWriter {
 
 // MARK: - completed downloads store
 
+struct DownloadedChapterMark: Codable, Hashable, Identifiable {
+    var title: String
+    /// 0-based page index in the merged PDF.
+    var startPage: Int
+    var pageCount: Int
+    var id: String { "\(startPage)-\(title)" }
+}
+
 struct DownloadedRecord: Codable, Identifiable {
     var albumId: String
     var title: String
@@ -66,6 +74,9 @@ struct DownloadedRecord: Codable, Identifiable {
     var source: String?
     /// Cover URL for sources whose cover is not derivable from albumId.
     var cover: String?
+    /// Per-chapter page boundaries for multi-chapter merged PDFs; nil for
+    /// single-chapter books and records created by older builds.
+    var chapterMarks: [DownloadedChapterMark]?
     var id: String { albumId }
     var isWnacg: Bool { source == "wnacg" }
     var fileURL: URL { DownloadedStore.documents.appendingPathComponent(fileName) }
@@ -324,11 +335,13 @@ final class DownloadManager: ObservableObject {
             defer { try? fm.removeItem(at: tmp) }
 
             var entries: [(name: String, file: URL)] = []
+            var chapterMarks: [DownloadedChapterMark] = []
             var missing: [String] = []
             var samples: [(Date, Int64)] = [(Date(), 0)]
             let multi = plan.count > 1
 
             for (ci, item) in plan.enumerated() {
+                let startPage = entries.count
                 job.phase = multi ? "下载 \(item.name)（\(ci + 1)/\(plan.count)）" : "下载中…"
                 let pages = item.pages
                 var idx = 0
@@ -383,6 +396,10 @@ final class DownloadManager: ObservableObject {
                     }
                     idx += batch.count
                 }
+                let added = entries.count - startPage
+                if added > 0 {
+                    chapterMarks.append(DownloadedChapterMark(title: item.name, startPage: startPage, pageCount: added))
+                }
             }
 
             if Task.isCancelled { throw CancellationError() }
@@ -408,7 +425,8 @@ final class DownloadManager: ObservableObject {
                                         bytes: totalBytes, fileName: fileName,
                                         date: Date().timeIntervalSince1970,
                                         source: job.source,
-                                        cover: job.cover.isEmpty ? nil : job.cover))
+                                        cover: job.cover.isEmpty ? nil : job.cover,
+                                        chapterMarks: chapterMarks.count > 1 ? chapterMarks : nil))
             store.setCategory(job.category, for: job.albumId)
             job.state = .done
             job.phase = "完成"
@@ -477,7 +495,7 @@ struct DownloadsView: View {
                             .padding(.vertical, 2)
                             .background {
                                 if rec.fileURL.pathExtension.lowercased() == "pdf" {
-                                    NavigationLink(destination: LocalPdfView(url: rec.fileURL, title: rec.title)) {
+                                    NavigationLink(destination: LocalPdfView(url: rec.fileURL, title: rec.title, chapters: rec.chapterMarks ?? [])) {
                                         EmptyView()
                                     }
                                     .opacity(0)

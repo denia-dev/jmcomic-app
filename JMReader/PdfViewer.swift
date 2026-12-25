@@ -8,10 +8,12 @@ import PDFKit
 struct LocalPdfView: View {
     let url: URL
     let title: String
+    var chapters: [DownloadedChapterMark] = []
     @Environment(\.dismiss) private var dismiss
 
     @State private var showChrome = true
     @State private var showBrightness = false
+    @State private var showChapters = false
     @State private var currentPage = 0
     @State private var pageCount = 0
     @State private var sliderValue: Double = 0
@@ -21,6 +23,20 @@ struct LocalPdfView: View {
     @AppStorage("reader.mode") private var readerMode = "scroll"   // scroll | page
     @AppStorage("reader.brightness") private var readerBrightness = 1.0
     private var paged: Bool { readerMode == "page" }
+
+    private var validChapters: [DownloadedChapterMark] {
+        guard chapters.count > 1 else { return [] }
+        if pageCount > 0 {
+            let filtered = chapters.filter { $0.startPage >= 0 && $0.startPage < pageCount }
+            return filtered.count > 1 ? filtered : []
+        }
+        return chapters
+    }
+
+    private var currentChapterIndex: Int? {
+        guard !validChapters.isEmpty else { return nil }
+        return validChapters.lastIndex { $0.startPage <= currentPage } ?? 0
+    }
 
     var body: some View {
         ZStack {
@@ -47,6 +63,33 @@ struct LocalPdfView: View {
         .swipeAnywhereBack(enabled: !sliderEditing && !paged) {
             if Date().timeIntervalSince(sliderEditEndedAt) > 0.35 { dismiss() }
         }
+        .sheet(isPresented: $showChapters) {
+            let list = validChapters
+            ReaderChapterSheet(
+                title: "目录 · 共 \(list.count) 话",
+                items: list.enumerated().map { idx, ch in
+                    let start = ch.startPage + 1
+                    let end: Int
+                    if ch.pageCount > 0 {
+                        end = pageCount > 0 ? min(ch.startPage + ch.pageCount, pageCount) : ch.startPage + ch.pageCount
+                    } else if idx < list.count - 1 {
+                        end = list[idx + 1].startPage
+                    } else {
+                        end = max(pageCount, start)
+                    }
+                    return ReaderChapterItem(id: ch.id, title: ch.title, subtitle: "第 \(start)-\(end) 页")
+                },
+                currentIndex: currentChapterIndex
+            ) { idx in
+                showChapters = false
+                guard list.indices.contains(idx) else { return }
+                let target = pageCount > 0
+                    ? min(max(list[idx].startPage, 0), pageCount - 1)
+                    : max(list[idx].startPage, 0)
+                sliderValue = Double(target)
+                jumpTarget = target
+            }
+        }
         .onChange(of: currentPage) { page in
             if !sliderEditing { sliderValue = Double(page) }
         }
@@ -60,11 +103,25 @@ struct LocalPdfView: View {
                     Image(systemName: "chevron.left").font(.headline)
                         .padding(9).glassSurface(Circle(), interactive: true)
                 }
-                Text(title)
-                    .font(.subheadline).lineLimit(1)
-                    .padding(.horizontal, 10).padding(.vertical, 6)
-                    .glassSurface(RoundedRectangle(cornerRadius: 10))
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(title)
+                        .font(.subheadline).lineLimit(1)
+                    if let idx = currentChapterIndex, validChapters.indices.contains(idx) {
+                        Text(validChapters[idx].title)
+                            .font(.caption2).foregroundColor(.white.opacity(0.7)).lineLimit(1)
+                    }
+                }
+                .padding(.horizontal, 10).padding(.vertical, 6)
+                .glassSurface(RoundedRectangle(cornerRadius: 10))
                 Spacer()
+                if validChapters.count > 1 {
+                    Button { showChapters = true } label: {
+                        Image(systemName: "list.bullet")
+                            .font(.subheadline)
+                            .padding(9)
+                            .glassSurface(Circle(), interactive: true)
+                    }
+                }
                 Button { withAnimation(.easeInOut(duration: 0.2)) { showBrightness.toggle() } } label: {
                     Image(systemName: "sun.max")
                         .font(.subheadline)

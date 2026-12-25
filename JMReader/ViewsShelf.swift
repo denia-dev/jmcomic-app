@@ -569,7 +569,7 @@ struct BookshelfView: View {
     private func destination(for item: ShelfItem) -> some View {
         switch item {
         case .download(let r):
-            LocalPdfView(url: r.fileURL, title: r.title)
+            LocalPdfView(url: r.fileURL, title: r.title, chapters: r.chapterMarks ?? [])
         case .local(let b):
             localDestination(b)
         }

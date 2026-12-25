@@ -23,6 +23,7 @@ struct ReaderView: View {
     @State private var currentPage: Int = 0
     @State private var showChrome = true
     @State private var showBrightness = false
+    @State private var showChapters = false
     @State private var loading = true
     @State private var loadFailed = false
     @State private var jumpTarget: Int?
@@ -84,6 +85,18 @@ struct ReaderView: View {
         .restoreSwipeBack(enabled: !paged)
         .swipeAnywhereBack(enabled: !sliderEditing && !paged) {
             if Date().timeIntervalSince(sliderEditEndedAt) > 0.35 { dismiss() }
+        }
+        .sheet(isPresented: $showChapters) {
+            ReaderChapterSheet(
+                title: "目录 · 共 \(chapters.count) 话",
+                items: chapters.map { ReaderChapterItem(id: $0.id, title: $0.name, subtitle: nil) },
+                currentIndex: chapterIndex
+            ) { idx in
+                showChapters = false
+                if chapters.indices.contains(idx) {
+                    selectChapter(chapters[idx])
+                }
+            }
         }
         .onChange(of: readerRTL) { _ in
             if paged { displayIndex = displayIndex(forLogical: currentPage) }
@@ -258,6 +271,14 @@ struct ReaderView: View {
                     .padding(.horizontal, 10).padding(.vertical, 6)
                     .glassSurface(RoundedRectangle(cornerRadius: 10))
                 Spacer()
+                if chapters.count > 1 {
+                    Button { showChapters = true } label: {
+                        Image(systemName: "list.bullet")
+                            .font(.subheadline)
+                            .padding(9)
+                            .glassSurface(Circle(), interactive: true)
+                    }
+                }
                 Button { withAnimation(.easeInOut(duration: 0.2)) { showBrightness.toggle() } } label: {
                     Image(systemName: "sun.max")
                         .font(.subheadline)
@@ -399,15 +420,19 @@ struct ReaderView: View {
         }
     }
 
-    private func stepChapter(_ delta: Int) {
-        guard let idx = chapterIndex else { return }
-        let next = idx + delta
-        guard chapters.indices.contains(next) else { return }
-        let target = chapters[next]
+    private func selectChapter(_ target: ChapterRef) {
+        guard target.id != chapterId else { return }
         Task {
             await openChapter(id: target.id, page: 0)
             resetNonce += 1
         }
+    }
+
+    private func stepChapter(_ delta: Int) {
+        guard let idx = chapterIndex else { return }
+        let next = idx + delta
+        guard chapters.indices.contains(next) else { return }
+        selectChapter(chapters[next])
     }
 
     private var hasNextChapter: Bool {
@@ -582,5 +607,69 @@ private struct ReaderPageView: View {
                 failed = true
             }
         }
+    }
+}
+
+struct ReaderChapterItem: Identifiable {
+    let id: String
+    let title: String
+    let subtitle: String?
+}
+
+/// Shared chapter directory sheet used by both the online reader and
+/// the downloaded PDF viewer.
+struct ReaderChapterSheet: View {
+    let title: String
+    let items: [ReaderChapterItem]
+    let currentIndex: Int?
+    let onSelect: (Int) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ScrollViewReader { proxy in
+                List(Array(items.enumerated()), id: \.offset) { idx, item in
+                    let isCurrent = idx == currentIndex
+                    Button {
+                        onSelect(idx)
+                    } label: {
+                        HStack(spacing: 10) {
+                            Text(item.title)
+                                .font(.subheadline)
+                                .fontWeight(isCurrent ? .semibold : .regular)
+                                .foregroundColor(isCurrent ? accentPink : .primary)
+                                .lineLimit(1)
+                            Spacer()
+                            if let subtitle = item.subtitle, !subtitle.isEmpty {
+                                Text(subtitle)
+                                    .font(.caption)
+                                    .foregroundColor(isCurrent ? accentPink : .secondary)
+                            }
+                            if isCurrent {
+                                Image(systemName: "checkmark")
+                                    .font(.caption)
+                                    .foregroundColor(accentPink)
+                            }
+                        }
+                    }
+                    .id(idx)
+                }
+                .onAppear {
+                    if let currentIndex, items.indices.contains(currentIndex) {
+                        proxy.scrollTo(currentIndex, anchor: .center)
+                    }
+                }
+            }
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("关闭") { dismiss() }
+                        .foregroundColor(accentPink)
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
     }
 }
