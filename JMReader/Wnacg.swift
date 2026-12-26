@@ -313,6 +313,10 @@ final class WnacgClient {
     }
 
     static func parseUserList(_ html: String) -> [WnacgComic] {
+        // The app's iPhone UA gets the mobile template, whose user page
+        // uses the same cate- list markup as the main list; gallary_item
+        // blocks only appear in the desktop template.
+        if !html.contains("gallary_item") { return parseList(html) }
         var out: [WnacgComic] = []
         var seen = Set<String>()
         for chunk in html.components(separatedBy: "gallary_item") {
