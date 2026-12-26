@@ -2138,6 +2138,27 @@ struct SettingsView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    Divider().padding(.leading, 52)
+                    Button {
+                        if let url = URL(string: "https://t.me/+1lH8f8b_64ljZGFl") {
+                            UIApplication.shared.open(url)
+                        }
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "paperplane")
+                                .foregroundColor(accentPink)
+                                .frame(width: 24)
+                            Text("交流群").foregroundColor(.primary)
+                            Spacer()
+                            Text("Telegram").foregroundColor(.secondary)
+                            Image(systemName: "chevron.right")
+                                .font(.caption).foregroundColor(.secondary)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
                 }
                 .padding(.vertical, 6)
                 .glassSurface(RoundedRectangle(cornerRadius: 20, style: .continuous))

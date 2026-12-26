@@ -1,5 +1,7 @@
 package com.denia.jmreader
 
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -226,6 +228,22 @@ fun SettingsScreen(router: Router, account: AccountStore) {
                         else ->
                             Text("已是最新", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
+                    Text(" ›", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+            IosCard(radius = 16.dp, onClick = {
+                try {
+                    context.startActivity(
+                        Intent(Intent.ACTION_VIEW, Uri.parse("https://t.me/+1lH8f8b_64ljZGFl"))
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                } catch (e: Exception) { }
+            }, modifier = Modifier.fillMaxWidth()) {
+                Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text("交流群", fontSize = 16.sp)
+                    Spacer(Modifier.weight(1f))
+                    Text("Telegram", fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Text(" ›", color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
