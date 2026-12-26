@@ -218,23 +218,104 @@ final class WnacgClient {
     func pageURLs(aid: String) async throws -> [URL] {
         let html = try await fetch("\(base)/photos-item-aid-\(aid).html",
                                    referer: "\(base)/photos-slide-aid-\(aid).html")
-        // mReader.initData({"page_url":["http://img5.qy0.ru/...?verify=...", ...]})
-        guard let start = html.range(of: "\"page_url\"") else { throw WnacgError.parseFailed }
-        let tail = html[start.upperBound...]
-        let pattern = #"https?:\\?/\\?/[^"\\]+"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else {
-            throw WnacgError.parseFailed
+        return try Self.parsePageURLs(html)
+    }
+
+    /// mReader.initData({...}): page_url holds only the first pages in
+    /// plain text; the rest arrive as p_enc [hostIndex, base64] entries
+    /// keyed to the site host (domain-bound anti-mirror scheme).
+    static func parsePageURLs(_ html: String) throws -> [URL] {
+        guard let obj = extractInitData(html) else { throw WnacgError.parseFailed }
+        let plain = (obj["page_url"] as? [String]) ?? []
+        var urls: [URL] = plain.compactMap { URL(string: httpsify($0)) }
+        guard urls.count == plain.count else { throw WnacgError.parseFailed }
+        let enc = (obj["p_enc"] as? [[Any]]) ?? []
+        if !enc.isEmpty {
+            let hosts = (obj["h_map"] as? [String]) ?? []
+            let sig = obj["h_sig"] as? String ?? ""
+            guard String(format: "%08x", fnv32("wnacg.com|wN5@cG8^tB3&zH6")) == sig.lowercased() else {
+                throw WnacgError.parseFailed
+            }
+            let k1 = fnv32("wnacg.com|rM9#kL2$vP7!qX4")
+            for (j, pair) in enc.enumerated() {
+                guard pair.count >= 2,
+                      let hIdx = (pair[0] as? NSNumber)?.intValue,
+                      hosts.indices.contains(hIdx),
+                      let b64 = pair[1] as? String,
+                      let path = decodePath(b64, k1: k1, idx: plain.count + j),
+                      let u = URL(string: httpsify(hosts[hIdx] + path)) else {
+                    throw WnacgError.parseFailed
+                }
+                urls.append(u)
+            }
         }
-        let ns = tail as NSString
-        var urls: [URL] = []
-        for m in regex.matches(in: String(tail), range: NSRange(location: 0, length: ns.length)) {
-            var s = ns.substring(with: m.range)
-            s = s.replacingOccurrences(of: "\\/", with: "/")
-            if s.hasPrefix("http://") { s = "https://" + s.dropFirst(7) }
-            if let u = URL(string: s) { urls.append(u) }
+        if let sizes = obj["page_size"] as? [Any], !sizes.isEmpty, sizes.count != urls.count {
+            throw WnacgError.parseFailed
         }
         if urls.isEmpty { throw WnacgError.parseFailed }
         return urls
+    }
+
+    private static func httpsify(_ s: String) -> String {
+        let t = s.replacingOccurrences(of: "\\/", with: "/")
+        return t.hasPrefix("http://") ? "https://" + t.dropFirst(7) : t
+    }
+
+    private static func fnv32(_ s: String) -> UInt32 {
+        var h: UInt32 = 2166136261
+        for c in s.unicodeScalars { h = (h ^ c.value) &* 16777619 }
+        return h
+    }
+
+    private static func decodePath(_ b64: String, k1: UInt32, idx: Int) -> String? {
+        var t = b64
+        while t.count % 4 != 0 { t += "=" }
+        guard let data = Data(base64Encoded: t) else { return nil }
+        var x = k1 ^ (UInt32(truncatingIfNeeded: idx) &* 2654435761)
+        if x == 0 { x = 0x9E3779B9 }
+        var out = [UInt8]()
+        out.reserveCapacity(data.count)
+        for byte in data {
+            x ^= x << 13
+            x ^= x >> 17
+            x ^= x << 5
+            out.append(byte ^ UInt8(truncatingIfNeeded: x))
+        }
+        return String(bytes: out, encoding: .utf8)
+    }
+
+    /// Balanced-brace extraction of the mReader.initData({...}) object.
+    private static func extractInitData(_ html: String) -> [String: Any]? {
+        guard let marker = html.range(of: "mReader.initData(") else { return nil }
+        let rest = html[marker.upperBound...]
+        guard let open = rest.firstIndex(of: "{") else { return nil }
+        var depth = 0
+        var inString = false
+        var escaped = false
+        var idx = open
+        while idx < rest.endIndex {
+            let ch = rest[idx]
+            if inString {
+                if escaped { escaped = false }
+                else if ch == "\\" { escaped = true }
+                else if ch == "\"" { inString = false }
+            } else if ch == "\"" {
+                inString = true
+            } else if ch == "{" {
+                depth += 1
+            } else if ch == "}" {
+                depth -= 1
+                if depth == 0 {
+                    let json = String(rest[open...idx])
+                    guard let data = json.data(using: .utf8),
+                          let obj = try? JSONSerialization.jsonObject(with: data),
+                          let dict = obj as? [String: Any] else { return nil }
+                    return dict
+                }
+            }
+            idx = rest.index(after: idx)
+        }
+        return nil
     }
 
     /// "wnacg123456" (the ID shown/copied on detail pages) -> "123456".

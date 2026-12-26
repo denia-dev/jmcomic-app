@@ -117,7 +117,24 @@ final class ImagePipe {
         return await downloaded.byPreparingForDisplay() ?? downloaded
     }
 
+    /// Single-page total cap: host racing must not run wave after wave
+    /// past 18s on a hung connection; fail so the reader can retry.
     private func fetchWithRace(path: String, targetWidth: CGFloat) async -> (String, Data, UIImage)? {
+        await withTaskGroup(of: (String, Data, UIImage)?.self) { group in
+            group.addTask { await self.fetchWithRaceInner(path: path, targetWidth: targetWidth) }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: 18_000_000_000)
+                return nil
+            }
+            for await result in group {
+                group.cancelAll()
+                return result
+            }
+            return nil
+        }
+    }
+
+    private func fetchWithRaceInner(path: String, targetWidth: CGFloat) async -> (String, Data, UIImage)? {
         let hosts = LineStore.shared.orderedImgHosts()
         guard let primary = hosts.first else { return nil }
         if hosts.count == 1 {
