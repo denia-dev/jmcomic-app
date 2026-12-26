@@ -67,8 +67,13 @@ struct WnacgDetailInfo {
     var categoryID: Int?
     var categoryName: String = ""
     var uploader: String = ""
+    var uploaderID: String = ""
+    var pages: Int = 0
+    var favourites: Int = 0
     var tags: [WnacgTag] = []
     var intro: String = ""
+    var related: [WnacgComic] = []
+    var similar: [WnacgComic] = []
 }
 
 // MARK: local store (favourites + history)
@@ -185,6 +190,15 @@ final class WnacgClient {
         return Self.parseDetail(html)
     }
 
+    /// Uploader works list; pagination is cursor-based on the site
+    /// (/albums-user-uid-{uid}-cursor-{lastAid}.html), markup differs
+    /// from the main list (gallary_item blocks).
+    func uploaderWorks(uid: String, cursor: String? = nil) async throws -> [WnacgComic] {
+        let suffix = cursor.map { "-cursor-\($0)" } ?? ""
+        let html = try await fetch("\(base)/albums-user-uid-\(uid)\(suffix).html")
+        return Self.parseUserList(html)
+    }
+
     func search(keyword: String, page: Int) async throws -> [WnacgComic] {
         let q = keyword.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? keyword
         var url = "\(base)/search/?q=\(q)"
@@ -252,12 +266,18 @@ final class WnacgClient {
             info.categoryName = decodeEntities(m[1])
                 .trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        if let name = firstMatch(#"href="/albums-user-uid-\d+\.html">([^<]+)</a>"#, in: html) {
-            info.uploader = decodeEntities(name)
+        if let m = firstGroups(#"href="/albums-user-uid-(\d+)\.html">([^<]+)</a>"#, in: html) {
+            info.uploaderID = m[0]
+            info.uploader = decodeEntities(m[1])
                 .trimmingCharacters(in: .whitespacesAndNewlines)
         }
+        // Pages + favourite count: <span class="date">201P · 收藏 281</span>
+        if let meta = firstMatch(#"class="date">([^<]+)</span>"#, in: html) {
+            info.pages = Int(firstMatch(#"(\d+)\s*P"#, in: meta) ?? "") ?? 0
+            info.favourites = Int(firstMatch(#"收藏\s*(\d+)"#, in: meta) ?? "") ?? 0
+        }
         // Tags: <a class="dv-tag" href="/albums-index-tag-{encoded}.html">name</a>
-        info.tags = allGroups(#"class="dv-tag" href="(/albums-index-tag-[^"]+\.html)">([^<]+)</a>"#,
+        info.tags = allGroups(#"class="dv-tag"[^>]*href="(/albums-index-tag-[^"]+\.html)">([^<]+)</a>"#,
                               in: html).map {
             WnacgTag(name: decodeEntities($0[1])
                         .trimmingCharacters(in: .whitespacesAndNewlines),
@@ -267,9 +287,50 @@ final class WnacgClient {
         if let raw = firstMatch(#"class="dv-desc-text"[^>]*>([\s\S]*?)</div>"#, in: html) {
             let text = stripTags(raw)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            if text != "暫無簡介" { info.intro = text }
+            if !text.contains("暫無簡介") { info.intro = text }
+        }
+        // Related blocks: dv-rec-item anchors under two section headings.
+        let sections = html.components(separatedBy: "dv-section-hd")
+        for section in sections.dropFirst() {
+            let items = parseRelated(section)
+            if items.isEmpty { continue }
+            if section.contains("看過這本的人也看了") { info.related = items }
+            else if section.contains("相似標籤推薦") { info.similar = items }
         }
         return info
+    }
+
+    private static func parseRelated(_ html: String) -> [WnacgComic] {
+        allGroups(#"class="dv-rec-item" href="/photos-index-aid-(\d+)\.html">[\s\S]*?<img src="([^"]+)"[^>]*>[\s\S]*?class="dv-rec-title">([^<]+)</p>"#,
+                  in: html).map { g in
+            var cover = g[1]
+            if cover.hasPrefix("//") { cover = "https:" + cover }
+            return WnacgComic(aid: g[0],
+                              title: decodeEntities(g[2])
+                                  .trimmingCharacters(in: .whitespacesAndNewlines),
+                              cover: cover, pages: 0, date: "")
+        }.filter { !$0.title.isEmpty }
+    }
+
+    static func parseUserList(_ html: String) -> [WnacgComic] {
+        var out: [WnacgComic] = []
+        var seen = Set<String>()
+        for chunk in html.components(separatedBy: "gallary_item") {
+            guard let aid = firstMatch(#"photos-index-aid-(\d+)\.html"#, in: chunk),
+                  !seen.contains(aid) else { continue }
+            let title = decodeEntities(
+                firstMatch(#"class="title">[\s\S]*?title="([^"]+)""#, in: chunk) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if title.isEmpty { continue }
+            var cover = firstMatch(#"<img[^>]+src="([^"]+)""#, in: chunk) ?? ""
+            if cover.hasPrefix("//") { cover = "https:" + cover }
+            let pages = Int(firstMatch(#"(\d+)\s*[張张][圖图]片"#, in: chunk) ?? "") ?? 0
+            let date = firstMatch(#"(\d{4}-\d{2}-\d{2})"#, in: chunk) ?? ""
+            seen.insert(aid)
+            out.append(WnacgComic(aid: aid, title: title, cover: cover,
+                                  pages: pages, date: date))
+        }
+        return out
     }
 
     private static func firstGroups(_ pattern: String, in text: String) -> [String]? {
@@ -735,6 +796,8 @@ struct WnacgDetailView: View {
     @State private var info: WnacgDetailInfo?
     @State private var categoryRoute: WnacgCategory?
     @State private var tagRoute: WnacgTag?
+    @State private var uploaderRoute: String?
+    @State private var idCopied = false
 
     var body: some View {
         ScrollView {
@@ -743,19 +806,7 @@ struct WnacgDetailView: View {
                 VStack(alignment: .leading, spacing: 12) {
                     Text(comic.title)
                         .font(.title3.weight(.bold))
-                    HStack(spacing: 10) {
-                        if comic.pages > 0 {
-                            Text("\(comic.pages) 页")
-                                .font(.caption.weight(.medium))
-                                .padding(.horizontal, 10).padding(.vertical, 5)
-                                .background(accentPink.opacity(0.15))
-                                .foregroundColor(accentPink)
-                                .cornerRadius(999)
-                        }
-                        if !comic.date.isEmpty {
-                            Text(comic.date).font(.caption).foregroundColor(.secondary)
-                        }
-                    }
+                    metaRow
                     HStack(spacing: 12) {
                         Button { showReader = true } label: {
                             Text(lastPage.map { "继续阅读 第\($0)页" } ?? "开始阅读")
@@ -782,7 +833,15 @@ struct WnacgDetailView: View {
                 .padding(.horizontal, 16).padding(.vertical, 14)
             }
         }
+        .navigationTitle("详情")
         .navigationBarTitleDisplayMode(.inline)
+        .navigationDestination(isPresented: Binding(
+            get: { uploaderRoute != nil },
+            set: { if !$0 { uploaderRoute = nil } })) {
+            if let uid = uploaderRoute {
+                WnacgUploaderView(uid: uid, name: info?.uploader ?? "")
+            }
+        }
         .navigationDestination(isPresented: Binding(
             get: { categoryRoute != nil },
             set: { if !$0 { categoryRoute = nil } })) {
@@ -836,6 +895,51 @@ struct WnacgDetailView: View {
         }
     }
 
+    private var displayPages: Int {
+        if let info, info.pages > 0 { return info.pages }
+        return comic.pages
+    }
+
+    private var metaRow: some View {
+        HStack(spacing: 5) {
+            Button {
+                UIPasteboard.general.string = "wnacg\(comic.aid)"
+                withAnimation { idCopied = true }
+                Task {
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    withAnimation { idCopied = false }
+                }
+            } label: {
+                HStack(spacing: 3) {
+                    Text("ID wnacg\(comic.aid)")
+                    Image(systemName: idCopied ? "checkmark" : "doc.on.doc")
+                        .font(.system(size: 9))
+                    if idCopied { Text("已复制") }
+                }
+                .font(.caption).foregroundColor(accentPink)
+            }
+            .buttonStyle(.plain)
+            Text("· \(metaLine)").font(.caption).foregroundColor(.secondary)
+        }
+    }
+
+    private var metaLine: String {
+        var parts: [String] = []
+        if let info, info.favourites > 0 { parts.append("收藏 \(info.favourites)") }
+        if displayPages > 0 { parts.append("\(displayPages) 页") }
+        if !comic.date.isEmpty { parts.append(comic.date) }
+        return parts.joined(separator: " · ")
+    }
+
+    private func sectionHeader(_ title: String) -> some View {
+        HStack(spacing: 6) {
+            RoundedRectangle(cornerRadius: 2)
+                .fill(accentPink).frame(width: 3, height: 14)
+            Text(title).font(.subheadline.weight(.bold))
+        }
+        .padding(.top, 6)
+    }
+
     @ViewBuilder
     private func detailMeta(_ info: WnacgDetailInfo) -> some View {
         if !info.categoryName.isEmpty || !info.uploader.isEmpty {
@@ -857,19 +961,62 @@ struct WnacgDetailView: View {
                     .buttonStyle(.plain)
                 }
                 if !info.uploader.isEmpty {
-                    Text("上傳者：\(info.uploader)")
-                        .font(.caption).foregroundColor(.secondary)
+                    Button {
+                        if !info.uploaderID.isEmpty { uploaderRoute = info.uploaderID }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "person.crop.circle")
+                            Text("上傳者：\(info.uploader)")
+                            if !info.uploaderID.isEmpty {
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 9))
+                            }
+                        }
+                        .font(.caption).foregroundColor(accentPink)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(info.uploaderID.isEmpty)
                 }
             }
         }
         if !info.tags.isEmpty {
+            sectionHeader("标签")
             FlowChips(items: info.tags.map(\.name)) { name in
                 tagRoute = info.tags.first { $0.name == name }
             }
         }
-        if !info.intro.isEmpty {
-            Text(info.intro)
-                .font(.subheadline).foregroundColor(.secondary)
+        sectionHeader("简介")
+        Text(info.intro.isEmpty ? "暂无简介" : info.intro)
+            .font(.subheadline).foregroundColor(.secondary)
+        if !info.related.isEmpty {
+            sectionHeader("看过这本的人也看了")
+            relatedGrid(info.related)
+        }
+        if !info.similar.isEmpty {
+            sectionHeader("相似标签推荐")
+            relatedGrid(info.similar)
+        }
+    }
+
+    private func relatedGrid(_ items: [WnacgComic]) -> some View {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10),
+                                 count: 3), spacing: 14) {
+            ForEach(items) { item in
+                NavigationLink {
+                    WnacgDetailView(comic: item)
+                } label: {
+                    VStack(alignment: .leading, spacing: 5) {
+                        WnacgCover(url: item.coverURL, cornerRadius: 8)
+                        Text(item.title)
+                            .font(.caption.weight(.medium))
+                            .foregroundColor(.primary)
+                            .lineLimit(2, reservesSpace: true)
+                            .multilineTextAlignment(.leading)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(.plain)
+            }
         }
     }
 
@@ -882,6 +1029,56 @@ struct WnacgDetailView: View {
                 .shadow(radius: 8)
         }
         .frame(height: 250)
+    }
+}
+
+struct WnacgUploaderView: View {
+    let uid: String
+    let name: String
+    @State private var items: [WnacgComic] = []
+    @State private var loading = false
+    @State private var ended = false
+    @State private var loadFailed = false
+
+    var body: some View {
+        ScrollView {
+            if loadFailed && items.isEmpty {
+                Button { Task { await loadMore() } } label: {
+                    Text("加载失败，点击重试").font(.headline).foregroundColor(accentPink)
+                }
+                .frame(maxWidth: .infinity).padding(.vertical, 60)
+            } else if items.isEmpty && ended {
+                Text("没有作品").foregroundColor(.secondary)
+                    .frame(maxWidth: .infinity).padding(.vertical, 60)
+            } else if items.isEmpty {
+                ProgressView("加载中…")
+                    .frame(maxWidth: .infinity).padding(.vertical, 60)
+            } else {
+                WnacgGrid(items: items, onLastAppear: {
+                    Task { await loadMore() }
+                })
+            }
+        }
+        .navigationTitle(name.isEmpty ? "上传者作品" : name)
+        .navigationBarTitleDisplayMode(.inline)
+        .task { if items.isEmpty { await loadMore() } }
+    }
+
+    private func loadMore() async {
+        if loading || ended { return }
+        loading = true
+        loadFailed = false
+        do {
+            let next = try await WnacgClient.shared.uploaderWorks(
+                uid: uid, cursor: items.last?.aid)
+            let known = Set(items.map(\.aid))
+            let fresh = next.filter { !known.contains($0.aid) }
+            if fresh.isEmpty { ended = true }
+            items += fresh
+        } catch {
+            loadFailed = true
+        }
+        loading = false
     }
 }
 
