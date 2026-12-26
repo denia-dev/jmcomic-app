@@ -167,6 +167,9 @@ final class WnacgClient {
     static let shared = WnacgClient()
     private let base = "https://www.wnacg.com"
     private let ua = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15"
+    private static let builtinKeys = ["wnacg.com", "rM9#kL2$vP7!qX4", "wN5@cG8^tB3&zH6"]
+    private var cachedKeys: [String]?
+    private var keysFetchedAt: Date?
 
     private func fetch(_ urlString: String, referer: String? = nil,
                        timeout: TimeInterval = 25) async throws -> String {
@@ -249,13 +252,67 @@ final class WnacgClient {
     func pageURLs(aid: String) async throws -> [URL] {
         let html = try await fetch("\(base)/photos-item-aid-\(aid).html",
                                    referer: "\(base)/photos-slide-aid-\(aid).html")
-        return try Self.parsePageURLs(html)
+        let keys = await currentKeys()
+        do {
+            return try Self.parsePageURLs(html, keys: keys)
+        } catch {
+            if keys != Self.builtinKeys,
+               let urls = try? Self.parsePageURLs(html, keys: Self.builtinKeys) {
+                return urls
+            }
+            if let fresh = await fetchKeys(), fresh != keys {
+                return try Self.parsePageURLs(html, keys: fresh)
+            }
+            throw error
+        }
+    }
+
+    private static func validKeys(_ value: Any?) -> [String]? {
+        guard let arr = value as? [String], arr.count == 3,
+              arr.allSatisfy({ (3...64).contains($0.count) && !$0.contains(where: { $0.isWhitespace || $0 == "/" }) })
+        else { return nil }
+        return arr
+    }
+
+    private func storedKeys() -> [String] {
+        if let cachedKeys { return cachedKeys }
+        if let stored = Self.validKeys(UserDefaults.standard.array(forKey: "wn.pageKeys")) {
+            cachedKeys = stored
+            return stored
+        }
+        return Self.builtinKeys
+    }
+
+    private func currentKeys() async -> [String] {
+        if let keysFetchedAt, Date().timeIntervalSince(keysFetchedAt) < 300 {
+            return storedKeys()
+        }
+        return await fetchKeys() ?? storedKeys()
+    }
+
+    private func fetchKeys() async -> [String]? {
+        let stamp = Int(Date().timeIntervalSince1970 / 60)
+        guard let url = URL(string:
+            "https://my-modules.peimingliang8.workers.dev/jm/domains.json?t=\(stamp)")
+        else { return nil }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 4
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              (resp as? HTTPURLResponse)?.statusCode == 200,
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let keys = Self.validKeys(obj["w"])
+        else { return nil }
+        cachedKeys = keys
+        keysFetchedAt = Date()
+        UserDefaults.standard.set(keys, forKey: "wn.pageKeys")
+        return keys
     }
 
     /// mReader.initData({...}): page_url holds only the first pages in
     /// plain text; the rest arrive as p_enc [hostIndex, base64] entries
     /// keyed to the site host (domain-bound anti-mirror scheme).
-    static func parsePageURLs(_ html: String) throws -> [URL] {
+    static func parsePageURLs(_ html: String, keys: [String] = builtinKeys) throws -> [URL] {
         guard let obj = extractInitData(html) else { throw WnacgError.parseFailed }
         let plain = (obj["page_url"] as? [String]) ?? []
         var urls: [URL] = plain.compactMap { URL(string: httpsify($0)) }
@@ -264,10 +321,11 @@ final class WnacgClient {
         if !enc.isEmpty {
             let hosts = (obj["h_map"] as? [String]) ?? []
             let sig = obj["h_sig"] as? String ?? ""
-            guard String(format: "%08x", fnv32("wnacg.com|wN5@cG8^tB3&zH6")) == sig.lowercased() else {
+            guard keys.count == 3,
+                  String(format: "%08x", fnv32("\(keys[0])|\(keys[2])")) == sig.lowercased() else {
                 throw WnacgError.parseFailed
             }
-            let k1 = fnv32("wnacg.com|rM9#kL2$vP7!qX4")
+            let k1 = fnv32("\(keys[0])|\(keys[1])")
             for (j, pair) in enc.enumerated() {
                 guard pair.count >= 2,
                       let hIdx = (pair[0] as? NSNumber)?.intValue,

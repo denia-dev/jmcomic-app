@@ -167,6 +167,18 @@ object WnacgStore {
         prefs = context.getSharedPreferences("wnacg.store", Context.MODE_PRIVATE)
     }
 
+    fun pageKeys(): List<String>? {
+        val raw = prefs?.getString("pageKeys", null) ?: return null
+        val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return null
+        if (arr.length() != 3) return null
+        return (0 until 3).map { arr.optString(it) }
+            .takeIf { list -> list.all { it.length in 3..64 } }
+    }
+
+    fun savePageKeys(keys: List<String>) {
+        prefs?.edit()?.putString("pageKeys", JSONArray(keys).toString())?.apply()
+    }
+
     private fun comicJson(c: WnacgComic): JSONObject = JSONObject()
         .put("aid", c.aid).put("title", c.title).put("cover", c.cover)
         .put("pages", c.pages).put("date", c.date)
@@ -240,6 +252,9 @@ object WnacgClient {
         "https://www.wn02.cc",
     )
     @Volatile private var activeBase: String = MIRRORS.first()
+    private val builtinKeys = listOf("wnacg.com", "rM9#kL2\$vP7!qX4", "wN5@cG8^tB3&zH6")
+    @Volatile private var cachedKeys: List<String>? = null
+    @Volatile private var keysFetchedAt: Long = 0
     private const val UA =
         "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15"
 
@@ -359,7 +374,7 @@ object WnacgClient {
      *  keyed to the site host (domain-bound anti-mirror scheme). The key
      *  domain is pinned to wnacg.com regardless of the mirror fetched
      *  from. Old-format payloads carry only page_url and are taken as-is. */
-    fun parsePageUrls(html: String): List<String> {
+    fun parsePageUrls(html: String, keys: List<String> = builtinKeys): List<String> {
         val obj = extractInitData(html) ?: throw Exception("页图解析失败")
         val plainArr = obj.optJSONArray("page_url")
         val plain = if (plainArr == null) emptyList() else
@@ -376,10 +391,11 @@ object WnacgClient {
                     hostsArr.opt(i) as? String ?: throw Exception("页图解析失败")
                 }
             val sig = obj.optString("h_sig")
-            val expected = fnv32("wnacg.com|wN5@cG8^tB3&zH6")
+            if (keys.size != 3) throw Exception("页图解析失败")
+            val expected = fnv32("${keys[0]}|${keys[2]}")
                 .toString(16).padStart(8, '0')
             if (expected != sig.lowercase()) throw Exception("页图解析失败")
-            val k1 = fnv32("wnacg.com|rM9#kL2\$vP7!qX4")
+            val k1 = fnv32("${keys[0]}|${keys[1]}")
             for (j in 0 until enc.length()) {
                 val pair = enc.optJSONArray(j) ?: throw Exception("页图解析失败")
                 if (pair.length() < 2) throw Exception("页图解析失败")
@@ -474,15 +490,62 @@ object WnacgClient {
         return null
     }
 
+    private fun validKeys(arr: JSONArray?): List<String>? {
+        if (arr == null || arr.length() != 3) return null
+        val keys = (0 until 3).map { arr.optString(it) }
+        return keys.takeIf { list ->
+            list.all { it.length in 3..64 && it.none { c -> c.isWhitespace() || c == '/' } }
+        }
+    }
+
+    private fun storedKeys(): List<String> =
+        cachedKeys ?: WnacgStore.pageKeys()?.also { cachedKeys = it } ?: builtinKeys
+
+    private suspend fun fetchKeys(): List<String>? {
+        val stamp = System.currentTimeMillis() / 60000
+        val body = runCatching {
+            fetchOnce(
+                "https://my-modules.peimingliang8.workers.dev/jm/domains.json?t=$stamp",
+                callTimeoutSec = 4,
+            )
+        }.getOrNull() ?: return null
+        val keys = validKeys(runCatching { JSONObject(body).optJSONArray("w") }.getOrNull())
+            ?: return null
+        cachedKeys = keys
+        keysFetchedAt = System.currentTimeMillis()
+        WnacgStore.savePageKeys(keys)
+        return keys
+    }
+
+    private suspend fun currentKeys(): List<String> {
+        if (System.currentTimeMillis() - keysFetchedAt < 300_000) return storedKeys()
+        return fetchKeys() ?: storedKeys()
+    }
+
     suspend fun pageUrls(aid: String): List<String> {
-        val html = fetchPath(
-            path = "/photos-item-aid-$aid.html",
-            refererPath = "/photos-slide-aid-$aid.html",
-            callTimeoutSec = 10,
-            attemptsPerMirror = 2,
-            validate = { runCatching { parsePageUrls(it) }.isSuccess },
-        )
-        return parsePageUrls(html)
+        suspend fun load(keys: List<String>): List<String> {
+            val html = fetchPath(
+                path = "/photos-item-aid-$aid.html",
+                refererPath = "/photos-slide-aid-$aid.html",
+                callTimeoutSec = 10,
+                attemptsPerMirror = 2,
+                validate = {
+                    runCatching { parsePageUrls(it, keys) }.isSuccess ||
+                        runCatching { parsePageUrls(it, builtinKeys) }.isSuccess
+                },
+            )
+            return runCatching { parsePageUrls(html, keys) }
+                .getOrElse { parsePageUrls(html, builtinKeys) }
+        }
+        val keys = currentKeys()
+        return try {
+            load(keys)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            val fresh = fetchKeys()
+            if (fresh != null && fresh != keys) load(fresh) else throw e
+        }
     }
 
     /** Fetch raw page image bytes without decoding, so download pipelines can
