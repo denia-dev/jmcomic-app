@@ -42,7 +42,9 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
@@ -117,8 +119,13 @@ class WnacgDetailInfo {
     var categoryId: Int? = null
     var categoryName: String = ""
     var uploader: String = ""
+    var uploaderId: String = ""
+    var pages: Int = 0
+    var favourites: Int = 0
     var tags: List<WnacgTag> = emptyList()
     var intro: String = ""
+    var related: List<WnacgComic> = emptyList()
+    var similar: List<WnacgComic> = emptyList()
 }
 
 // MARK: local store (favourites + history)
@@ -298,6 +305,13 @@ object WnacgClient {
     suspend fun detail(aid: String): WnacgDetailInfo =
         parseDetail(fetchPath("/photos-index-aid-$aid.html"))
 
+    /** Uploader works list; pagination is cursor-based on the site
+     *  (/albums-user-uid-{uid}-cursor-{lastAid}.html). */
+    suspend fun uploaderWorks(uid: String, cursor: String? = null): List<WnacgComic> {
+        val suffix = if (cursor.isNullOrEmpty()) "" else "-cursor-$cursor"
+        return parseUserList(fetchPath("/albums-user-uid-$uid$suffix.html"))
+    }
+
     private fun extractPageUrls(html: String): List<String> {
         // mReader.initData({"page_url":["http://img5.qy0.ru/...?verify=...", ...]})
         val start = html.indexOf("\"page_url\"")
@@ -393,11 +407,17 @@ object WnacgClient {
             info.categoryId = m.groupValues[1].toIntOrNull()
             info.categoryName = decodeEntities(m.groupValues[2]).trim()
         }
-        firstMatch("""href="/albums-user-uid-\d+\.html">([^<]+)</a>""", html)?.let {
-            info.uploader = decodeEntities(it).trim()
+        Regex("""href="/albums-user-uid-(\d+)\.html">([^<]+)</a>""").find(html)?.let { m ->
+            info.uploaderId = m.groupValues[1]
+            info.uploader = decodeEntities(m.groupValues[2]).trim()
+        }
+        // Pages + favourite count: <span class="date">201P · 收藏 281</span>
+        firstMatch("""class="date">([^<]+)</span>""", html)?.let { meta ->
+            info.pages = firstMatch("""(\d+)\s*P""", meta)?.toIntOrNull() ?: 0
+            info.favourites = firstMatch("""收藏\s*(\d+)""", meta)?.toIntOrNull() ?: 0
         }
         // Tags: <a class="dv-tag" href="/albums-index-tag-{encoded}.html">name</a>
-        info.tags = Regex("""class="dv-tag" href="(/albums-index-tag-[^"]+\.html)">([^<]+)</a>""")
+        info.tags = Regex("""class="dv-tag"[^>]*href="(/albums-index-tag-[^"]+\.html)">([^<]+)</a>""")
             .findAll(html)
             .map { WnacgTag(decodeEntities(it.groupValues[2]).trim(), it.groupValues[1]) }
             .filter { it.name.isNotEmpty() }
@@ -405,9 +425,47 @@ object WnacgClient {
         // Intro: <div class="dv-desc-text" ...> ... </div> ("暫無簡介" = empty)
         firstMatch("""class="dv-desc-text"[^>]*>([\s\S]*?)</div>""", html)?.let { raw ->
             val text = stripTags(raw).trim()
-            if (text != "暫無簡介") info.intro = text
+            if (!text.contains("暫無簡介")) info.intro = text
+        }
+        // Related blocks: dv-rec-item anchors under two section headings.
+        for (section in html.split("dv-section-hd").drop(1)) {
+            val items = parseRelated(section)
+            if (items.isEmpty()) continue
+            if (section.contains("看過這本的人也看了")) info.related = items
+            else if (section.contains("相似標籤推薦")) info.similar = items
         }
         return info
+    }
+
+    private fun parseRelated(html: String): List<WnacgComic> =
+        Regex("""class="dv-rec-item" href="/photos-index-aid-(\d+)\.html">[\s\S]*?<img src="([^"]+)"[^>]*>[\s\S]*?class="dv-rec-title">([^<]+)</p>""")
+            .findAll(html).map { m ->
+                var cover = m.groupValues[2]
+                if (cover.startsWith("//")) cover = "https:$cover"
+                WnacgComic(m.groupValues[1],
+                    decodeEntities(m.groupValues[3]).trim(), cover, 0, "")
+            }.filter { it.title.isNotEmpty() }.toList()
+
+    fun parseUserList(html: String): List<WnacgComic> {
+        // The app's iPhone UA gets the mobile template, whose user page
+        // uses the same cate- list markup as the main list; gallary_item
+        // blocks only appear in the desktop template.
+        if (!html.contains("gallary_item")) return parseList(html)
+        val out = mutableListOf<WnacgComic>()
+        val seen = mutableSetOf<String>()
+        for (chunk in html.split("gallary_item").drop(1)) {
+            val aid = firstMatch("""photos-index-aid-(\d+)\.html""", chunk) ?: continue
+            if (!seen.add(aid)) continue
+            val title = decodeEntities(
+                firstMatch("""class="title">[\s\S]*?title="([^"]+)"""", chunk) ?: "").trim()
+            if (title.isEmpty()) continue
+            var cover = firstMatch("""<img[^>]+src="([^"]+)"""", chunk) ?: ""
+            if (cover.startsWith("//")) cover = "https:$cover"
+            val pages = firstMatch("""(\d+)\s*[張张][圖图]片""", chunk)?.toIntOrNull() ?: 0
+            val date = firstMatch("""(\d{4}-\d{2}-\d{2})""", chunk) ?: ""
+            out.add(WnacgComic(aid, title, cover, pages, date))
+        }
+        return out
     }
 
     private fun firstMatch(pattern: String, text: String): String? =
@@ -772,6 +830,38 @@ fun WnacgHistoryScreen(router: Router) {
     }
 }
 
+@Composable
+private fun WnacgSectionHeader(title: String) {
+    Row(verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.padding(top = 6.dp)) {
+        Box(Modifier.width(3.dp).height(14.dp)
+            .clip(RoundedCornerShape(2.dp)).background(Pink))
+        Spacer(Modifier.width(6.dp))
+        Text(title, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+    }
+}
+
+@Composable
+private fun WnacgRelatedGrid(items: List<WnacgComic>, router: Router) {
+    Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        items.chunked(3).forEach { row ->
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                row.forEach { item ->
+                    Column(Modifier.weight(1f).clickable {
+                        router.push(WnacgDetailDest(item))
+                    }) {
+                        WnacgCover(item.cover, Modifier.fillMaxWidth())
+                        Text(item.title, maxLines = 2, minLines = 2,
+                            overflow = TextOverflow.Ellipsis, fontSize = 12.sp,
+                            lineHeight = 15.sp, modifier = Modifier.padding(top = 4.dp))
+                    }
+                }
+                repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
+            }
+        }
+    }
+}
+
 // MARK: detail
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -782,6 +872,9 @@ fun WnacgDetailScreen(dest: WnacgDetailDest, router: Router) {
     var favourited by remember(comic.aid, rev) { mutableStateOf(WnacgStore.isFavourite(comic.aid)) }
     val lastPage = remember(comic.aid, rev) { WnacgStore.lastPage(comic.aid) }
     var info by remember(comic.aid) { mutableStateOf<WnacgDetailInfo?>(null) }
+    var idCopied by remember(comic.aid) { mutableStateOf(false) }
+    val clipboard = LocalClipboardManager.current
+    val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val dlTask = DownloadManager.taskFor("wnacg-${comic.aid}")
     var downloaded by remember(comic.aid, dlTask?.state) {
@@ -793,7 +886,9 @@ fun WnacgDetailScreen(dest: WnacgDetailDest, router: Router) {
         if (info == null) info = runCatching { WnacgClient.detail(comic.aid) }.getOrNull()
     }
 
-    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
+    Column(Modifier.fillMaxSize()) {
+    TopBar(title = "详情") { router.pop() }
+    LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(bottom = 24.dp)) {
         item {
             // Blurred cover header with the cover card centred (iOS layout).
             Box(Modifier.fillMaxWidth().height(250.dp)) {
@@ -804,29 +899,29 @@ fun WnacgDetailScreen(dest: WnacgDetailDest, router: Router) {
                 }
                 WnacgCover(comic.cover,
                     Modifier.width(150.dp).align(Alignment.Center))
-                TextButton(onClick = { router.pop() },
-                    modifier = Modifier.align(Alignment.TopStart)) {
-                    Text("‹ 返回", color = Pink, fontSize = 15.sp)
-                }
             }
         }
         item {
             Column(Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
                 Text(comic.title, fontSize = 20.sp, fontWeight = FontWeight.Bold)
                 Spacer(Modifier.height(10.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    if (comic.pages > 0) {
-                        Surface(shape = RoundedCornerShape(50), color = Pink.copy(alpha = 0.15f)) {
-                            Text("${comic.pages} 页", fontSize = 12.sp,
-                                fontWeight = FontWeight.Medium, color = Pink,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp))
-                        }
-                    }
-                    if (comic.date.isNotEmpty()) {
-                        Text(comic.date, fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(if (idCopied) "ID wnacg${comic.aid} ✓ 已复制"
+                         else "ID wnacg${comic.aid} ⧉",
+                        fontSize = 12.sp, color = Pink,
+                        modifier = Modifier.clickable {
+                            clipboard.setText(AnnotatedString("wnacg${comic.aid}"))
+                            idCopied = true
+                            scope.launch { delay(1500); idCopied = false }
+                        })
+                    val displayPages = if ((info?.pages ?: 0) > 0) info!!.pages else comic.pages
+                    val meta = buildList {
+                        if ((info?.favourites ?: 0) > 0) add("收藏 ${info!!.favourites}")
+                        if (displayPages > 0) add("$displayPages 页")
+                        if (comic.date.isNotEmpty()) add(comic.date)
+                    }.joinToString(" · ")
+                    if (meta.isNotEmpty()) Text(" · $meta", fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 Spacer(Modifier.height(12.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -933,13 +1028,20 @@ fun WnacgDetailScreen(dest: WnacgDetailDest, router: Router) {
                                 }
                             }
                             if (d.uploader.isNotEmpty()) {
-                                Text("上傳者：${d.uploader}", fontSize = 12.sp,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text("上傳者：${d.uploader}" +
+                                        if (d.uploaderId.isNotEmpty()) " ›" else "",
+                                    fontSize = 12.sp, color = Pink,
+                                    modifier = Modifier.clickable(
+                                        enabled = d.uploaderId.isNotEmpty()) {
+                                        router.push(WnacgUploaderDest(d.uploaderId, d.uploader))
+                                    })
                             }
                         }
                     }
                     if (d.tags.isNotEmpty()) {
                         Spacer(Modifier.height(12.dp))
+                        WnacgSectionHeader("标签")
+                        Spacer(Modifier.height(8.dp))
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             d.tags.forEach { tag ->
@@ -957,10 +1059,93 @@ fun WnacgDetailScreen(dest: WnacgDetailDest, router: Router) {
                             }
                         }
                     }
-                    if (d.intro.isNotEmpty()) {
+                    Spacer(Modifier.height(12.dp))
+                    WnacgSectionHeader("简介")
+                    Spacer(Modifier.height(8.dp))
+                    Text(d.intro.ifEmpty { "暂无简介" }, fontSize = 14.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (d.related.isNotEmpty()) {
                         Spacer(Modifier.height(12.dp))
-                        Text(d.intro, fontSize = 14.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        WnacgSectionHeader("看过这本的人也看了")
+                        Spacer(Modifier.height(8.dp))
+                        WnacgRelatedGrid(d.related, router)
+                    }
+                    if (d.similar.isNotEmpty()) {
+                        Spacer(Modifier.height(12.dp))
+                        WnacgSectionHeader("相似标签推荐")
+                        Spacer(Modifier.height(8.dp))
+                        WnacgRelatedGrid(d.similar, router)
+                    }
+                }
+            }
+        }
+    }
+    }
+}
+
+@Composable
+fun WnacgUploaderScreen(dest: WnacgUploaderDest, router: Router) {
+    var items by remember(dest.uid) { mutableStateOf<List<WnacgComic>>(emptyList()) }
+    var loading by remember(dest.uid) { mutableStateOf(false) }
+    var ended by remember(dest.uid) { mutableStateOf(false) }
+    var loadFailed by remember(dest.uid) { mutableStateOf(false) }
+    val gridState = rememberLazyGridState()
+    val scope = rememberCoroutineScope()
+
+    suspend fun loadMore() {
+        if (loading || ended) return
+        loading = true
+        loadFailed = false
+        try {
+            val next = WnacgClient.uploaderWorks(dest.uid, items.lastOrNull()?.aid)
+            val known = items.mapTo(HashSet()) { it.aid }
+            val fresh = next.filter { it.aid !in known }
+            if (fresh.isEmpty()) ended = true
+            items = items + fresh
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) { loadFailed = true }
+        loading = false
+    }
+    LaunchedEffect(dest.uid) { if (items.isEmpty()) loadMore() }
+    val shouldLoadMore by remember {
+        derivedStateOf {
+            val info = gridState.layoutInfo
+            val last = info.visibleItemsInfo.lastOrNull()?.index ?: 0
+            !ended && !loading && items.isNotEmpty() && last >= items.size - 6
+        }
+    }
+    LaunchedEffect(shouldLoadMore) { if (shouldLoadMore) loadMore() }
+
+    Column(Modifier.fillMaxSize()) {
+        TopBar(title = dest.name.ifEmpty { "上传者作品" }) { router.pop() }
+        when {
+            loadFailed && items.isEmpty() -> Box(Modifier.fillMaxSize(),
+                contentAlignment = Alignment.Center) {
+                Text("加载失败，点击重试", color = Pink, fontWeight = FontWeight.Medium,
+                    modifier = Modifier.clickable { scope.launch { loadMore() } }
+                        .padding(16.dp))
+            }
+            items.isEmpty() && ended -> Box(Modifier.fillMaxSize(),
+                contentAlignment = Alignment.Center) {
+                Text("没有作品", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            items.isEmpty() -> Box(Modifier.fillMaxSize(),
+                contentAlignment = Alignment.Center) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    CircularProgressIndicator(color = Pink)
+                    Spacer(Modifier.height(12.dp))
+                    Text("加载中…", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+            else -> LazyVerticalGrid(GridCells.Fixed(3), state = gridState,
+                contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 20.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                items(items, key = { it.aid }) { WnacgCell(it, router) }
+                if (loading) item(span = { GridItemSpan(3) }) {
+                    Box(Modifier.fillMaxWidth().padding(12.dp),
+                        contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator(color = Pink)
                     }
                 }
             }

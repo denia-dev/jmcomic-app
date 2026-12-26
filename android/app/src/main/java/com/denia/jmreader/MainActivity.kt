@@ -169,6 +169,7 @@ fun JmApp(externalPdf: android.net.Uri? = null, onExternalPdfDone: () -> Unit = 
                         is WnacgDetailDest -> WnacgDetailScreen(top, router)
                         is WnacgReaderDest -> WnacgReaderScreen(top, router)
                         is WnacgListDest -> WnacgListScreen(top, router)
+                        is WnacgUploaderDest -> WnacgUploaderScreen(top, router)
                         WnacgFavouritesDest -> WnacgFavouritesScreen(router)
                         WnacgHistoryDest -> WnacgHistoryScreen(router)
                     }

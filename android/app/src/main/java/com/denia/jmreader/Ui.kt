@@ -133,6 +133,7 @@ data class WnacgDetailDest(val comic: WnacgComic) : Dest
 data class WnacgReaderDest(val comic: WnacgComic, val startPage: Int) : Dest
 /** kind: "cate" (arg = cate id) | "tag" (arg = tag path) | "search" (arg = keyword) */
 data class WnacgListDest(val title: String, val kind: String, val arg: String) : Dest
+data class WnacgUploaderDest(val uid: String, val name: String) : Dest
 object WnacgFavouritesDest : Dest
 object WnacgHistoryDest : Dest
 
