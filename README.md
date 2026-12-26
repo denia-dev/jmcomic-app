@@ -5,6 +5,8 @@
 
 网页版：https://my-modules.peimingliang8.workers.dev/jm/
 
+交流群（反馈问题）：https://t.me/+1lH8f8b_64ljZGFl
+
 [JM第三方阅读器介绍页](https://my-modules.peimingliang8.workers.dev/jm/intro)
 
 > 第三方客户端，与 JMComic 官方无关，仅供学习交流。
