@@ -200,6 +200,14 @@ final class WnacgClient {
     }
 
     func search(keyword: String, page: Int) async throws -> [WnacgComic] {
+        // ID search: detail pages show/copy "wnacg{aid}", but the site
+        // search matches titles only, so resolve an ID straight to its
+        // album instead of sending it to /search/.
+        if let aid = Self.idSearchAid(keyword) {
+            if page > 1 { return [] }
+            let html = try await fetch("\(base)/photos-index-aid-\(aid).html", timeout: 15)
+            return Self.parseDetailComic(html, aid: aid).map { [$0] } ?? []
+        }
         let q = keyword.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? keyword
         var url = "\(base)/search/?q=\(q)"
         if page > 1 { url += "&p=\(page)" }
@@ -227,6 +235,38 @@ final class WnacgClient {
         }
         if urls.isEmpty { throw WnacgError.parseFailed }
         return urls
+    }
+
+    /// "wnacg123456" (the ID shown/copied on detail pages) -> "123456".
+    static func idSearchAid(_ keyword: String) -> String? {
+        let kw = keyword.trimmingCharacters(in: .whitespaces).lowercased()
+        guard kw.hasPrefix("wnacg") else { return nil }
+        let digits = kw.dropFirst(5)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "-_ "))
+        guard !digits.isEmpty, digits.allSatisfy({ $0.isNumber }) else { return nil }
+        return String(digits)
+    }
+
+    /// Build a comic from a detail page (for ID search). Returns nil when
+    /// the page is not that album (missing ID lands on a generic page).
+    static func parseDetailComic(_ html: String, aid: String) -> WnacgComic? {
+        guard html.contains("wnacg\(aid)")
+                || html.contains("photos-index-aid-\(aid).html") else { return nil }
+        var title = decodeEntities(
+            firstMatch(#"<meta property="og:title" content="([^"]+)""#, in: html)
+            ?? firstMatch(#"<title>([^<]+)</title>"#, in: html) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        title = title.replacingOccurrences(
+            of: #"\s*[-|]\s*紳士漫畫.*$"#, with: "",
+            options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if title.isEmpty || title == "紳士漫畫" { return nil }
+        var cover = firstMatch(#"<meta property="og:image" content="([^"]+)""#, in: html)
+            ?? firstMatch(#"<img[^>]+src="([^"]*/data/t/[^"]+)""#, in: html) ?? ""
+        if cover.hasPrefix("//") { cover = "https:" + cover }
+        let date = firstMatch(#"上傳於\s*(\d{4}-\d{2}-\d{2})"#, in: html) ?? ""
+        return WnacgComic(aid: aid, title: title, cover: cover,
+                          pages: parseDetail(html).pages, date: date)
     }
 
     static func parseList(_ html: String) -> [WnacgComic] {

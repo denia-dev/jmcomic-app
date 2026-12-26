@@ -296,6 +296,14 @@ object WnacgClient {
     }
 
     suspend fun search(keyword: String, page: Int): List<WnacgComic> {
+        // ID search: detail pages show/copy "wnacg{aid}", but the site
+        // search matches titles only, so resolve an ID straight to its
+        // album instead of sending it to /search/.
+        idSearchAid(keyword)?.let { aid ->
+            if (page > 1) return emptyList()
+            val html = fetchPath("/photos-index-aid-$aid.html", callTimeoutSec = 10)
+            return parseDetailComic(html, aid)?.let { listOf(it) } ?: emptyList()
+        }
         val q = URLEncoder.encode(keyword, "UTF-8")
         var path = "/search/?q=$q"
         if (page > 1) path += "&p=$page"
@@ -372,6 +380,31 @@ object WnacgClient {
      *  紳士 pages are plain webp/jpeg (no JM scrambling), decoded as-is. */
     suspend fun fetchPageBitmap(url: String): Bitmap =
         decodePageBitmap(fetchPageBytes(url))
+
+    /** "wnacg123456" (the ID shown/copied on detail pages) -> "123456". */
+    fun idSearchAid(keyword: String): String? {
+        val kw = keyword.trim().lowercase()
+        if (!kw.startsWith("wnacg")) return null
+        val digits = kw.drop(5).trim('-', '_', ' ')
+        return digits.takeIf { it.isNotEmpty() && it.all { c -> c.isDigit() } }
+    }
+
+    /** Build a comic from a detail page (for ID search). Null when the
+     *  page is not that album (missing ID lands on a generic page). */
+    fun parseDetailComic(html: String, aid: String): WnacgComic? {
+        if (!html.contains("wnacg$aid")
+            && !html.contains("photos-index-aid-$aid.html")) return null
+        var title = decodeEntities(
+            firstMatch("<meta property=\"og:title\" content=\"([^\"]+)\"", html)
+                ?: firstMatch("<title>([^<]+)</title>", html) ?: "").trim()
+        title = title.replace(Regex("\\s*[-|]\\s*紳士漫畫.*$"), "").trim()
+        if (title.isEmpty() || title == "紳士漫畫") return null
+        var cover = firstMatch("<meta property=\"og:image\" content=\"([^\"]+)\"", html)
+            ?: firstMatch("<img[^>]+src=\"([^\"]*/data/t/[^\"]+)\"", html) ?: ""
+        if (cover.startsWith("//")) cover = "https:$cover"
+        val date = firstMatch("上傳於\\s*(\\d{4}-\\d{2}-\\d{2})", html) ?: ""
+        return WnacgComic(aid, title, cover, parseDetail(html).pages, date)
+    }
 
     fun parseList(html: String): List<WnacgComic> {
         // One <li> per album; split first so fields stay paired.
