@@ -739,7 +739,10 @@ object DownloadManager {
             }
             val jobs = pages.map { (cid, f) ->
                 PageJob(
-                    fetchRaw = { JmApi.fetchPhoto(cid, f) },
+                    // Downloads get a wider per-page budget than the
+                    // reader's 18s: slow hosts deserve a longer chance
+                    // when nobody is staring at a spinner.
+                    fetchRaw = { JmApi.fetchPhoto(cid, f, budgetMs = 45_000L) },
                     decode = { raw -> Descramble.decode(raw, cid, f) },
                 )
             }
@@ -763,7 +766,7 @@ object DownloadManager {
         val task = existing ?: Task(null, comic, category, State.RUNNING, 0, 0)
             .also { tasks.add(0, it) }
         run(context, task) {
-            val jobs = WnacgClient.pageUrls(comic.aid).map { url ->
+            val jobs = WnacgClient.pageUrls(comic.aid, expectedPages = comic.pages).map { url ->
                 PageJob(
                     fetchRaw = { WnacgClient.fetchPageBytes(url) },
                     decode = { raw -> WnacgClient.decodePageBitmap(raw) },

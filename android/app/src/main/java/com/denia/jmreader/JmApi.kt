@@ -5,6 +5,7 @@ import android.util.Base64
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -768,110 +769,123 @@ object JmApi {
         return bytes
     }
 
-    /** 首位节点 1.5s 对冲：健康时 0 多余请求，慢时拉起 2 个备份并发；
-     *  其余节点每波 3 个竞速。失败节点（网络/5xx）短时熔断沉底。 */
-    suspend fun fetchPhoto(chapterId: String, file: String): ByteArray =
-        // 单页总时限 18s（同 iOS ImagePipe.fetchWithRace）：竞速一波波换节点
-        // 也不能无限拖，超时抛错让阅读器走重试，而不是一直转圈。
-        withTimeoutOrNull(18_000L) {
-            fetchImagePath("media/photos/$chapterId/$file")
-        } ?: throw ApiException("图片加载超时，请重试")
+    /** 单页总预算内分波竞速：预算按波均分（阅读 18s / 3 波 ≈ 每波 6s），
+     *  每波并行拉起多个节点，波预算耗尽就取消整波换下一波——黑洞节点
+     *  最多吃掉一波预算，13 个节点在总时限内全部可达，不再像旧版
+     *  「每波 3 个 + 单请求 12s 上限」那样 18s 只碰得到前 6 个。
+     *  首波首位节点 1.5s 对冲：健康时 0 多余请求，慢/失败时才拉起
+     *  本波其余节点。失败或波内超时的节点短时熔断沉底。
+     *  下载传更大的 budgetMs：每波预算随之放宽，慢节点有更久机会。 */
+    suspend fun fetchPhoto(chapterId: String, file: String,
+                           budgetMs: Long = 18_000L): ByteArray =
+        fetchImagePath("media/photos/$chapterId/$file", budgetMs)
 
-    /** 封面同样走图片节点对冲竞速与熔断，避免单个失效 imgHost 卡死封面加载。 */
+    /** 封面同样走图片节点分波竞速与熔断，避免单个失效 imgHost 卡死封面加载。 */
     suspend fun fetchCover(id: String): ByteArray =
-        fetchImagePath("media/albums/${id}_3x4.jpg")
+        fetchImagePath("media/albums/${id}_3x4.jpg", 18_000L)
 
-    private suspend fun fetchImagePath(path: String): ByteArray {
+    private suspend fun fetchImagePath(path: String, budgetMs: Long): ByteArray {
         val hosts = Lines.orderedImgHosts()
         if (hosts.isEmpty()) throw ApiException("没有可用图片线路")
+        // ~6s per wave: 18s reader budget -> 3 waves of 5/5/3 for the
+        // 13-host pool; a 45s download budget -> 3 waves of ~15s each
+        // (attempts still capped by the image client's 12s call timeout).
+        val waveCount = (budgetMs / 6_000L).toInt().coerceIn(1, 3)
+        val waveSize = ((hosts.size + waveCount - 1) / waveCount).coerceIn(1, 7)
+        val waves = hosts.chunked(waveSize)
+        val deadline = System.currentTimeMillis() + budgetMs
         var last: Exception? = null
-        val remainingHosts: List<String> = if (!Lines.isImgHostCoolingDown(hosts.first())) {
-            val hedgeGroup = hosts.take(3)
-            var hedgeErr: Exception? = null
-            val won = coroutineScope {
-                val winner = CompletableDeferred<Pair<String, ByteArray>?>()
-                val remaining = AtomicInteger(hedgeGroup.size)
-                val primaryDone = CompletableDeferred<Unit>()
-                val jobs = mutableListOf<kotlinx.coroutines.Job>()
-                jobs += launch(Dispatchers.IO) {
-                    val h = hedgeGroup[0]
-                    try {
-                        val b = fetchValidImageBytes("https://$h/$path")
-                        winner.complete(h to b)
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        hedgeErr = e
-                        if (shouldCooldownHost(e)) Lines.markImgHostFailed(h)
-                        if (remaining.decrementAndGet() == 0) winner.complete(null)
-                    } finally {
-                        primaryDone.complete(Unit)
-                    }
-                }
-                val backups = hedgeGroup.drop(1)
-                if (backups.isNotEmpty()) {
-                    jobs += launch(Dispatchers.IO) {
-                        withTimeoutOrNull(1_500L) { primaryDone.await() }
-                        if (winner.isCompleted) return@launch
-                        backups.forEach { h ->
-                            launch(Dispatchers.IO) {
-                                try {
-                                    val b = fetchValidImageBytes("https://$h/$path")
-                                    winner.complete(h to b)
-                                } catch (e: CancellationException) {
-                                    throw e
-                                } catch (e: Exception) {
-                                    hedgeErr = e
-                                    if (shouldCooldownHost(e)) Lines.markImgHostFailed(h)
-                                    if (remaining.decrementAndGet() == 0) winner.complete(null)
-                                }
-                            }
-                        }
-                    }
-                }
-                val res = winner.await()
-                jobs.forEach { it.cancel() }
-                res
+        for ((index, wave) in waves.withIndex()) {
+            val remainingMs = deadline - System.currentTimeMillis()
+            if (remainingMs < 1_000L) break
+            // Split what is left evenly over the waves still to come, so
+            // an early wave that fails fast hands its budget to later
+            // waves instead of the total silently shrinking.
+            val waveBudgetMs = remainingMs / (waves.size - index)
+            val hedgeFirst = index == 0 && wave.size > 1 &&
+                !Lines.isImgHostCoolingDown(wave.first())
+            val result = raceImageWave(path, wave, waveBudgetMs, hedgeFirst)
+            if (result.winner != null) {
+                Lines.promoteImgHost(result.winner.first)
+                return result.winner.second
             }
-            if (won != null) {
-                Lines.promoteImgHost(won.first)
-                return won.second
+            if (result.error != null) last = result.error
+        }
+        throw last ?: ApiException("图片加载超时，请重试")
+    }
+
+    private class ImageWaveResult(
+        val winner: Pair<String, ByteArray>?,
+        val error: Exception?,
+    )
+
+    /** Race one wave of hosts under a hard wave budget. On budget
+     *  expiry the whole wave is cancelled and its unfinished hosts are
+     *  cooled down, so the next page starts past the black holes. */
+    private suspend fun raceImageWave(
+        path: String,
+        wave: List<String>,
+        budgetMs: Long,
+        hedgeFirst: Boolean,
+    ): ImageWaveResult = coroutineScope {
+        val winner = CompletableDeferred<Pair<String, ByteArray>?>()
+        val remaining = AtomicInteger(wave.size)
+        val lastError = AtomicReference<Exception?>(null)
+        val unfinished = java.util.Collections.synchronizedSet(wave.toMutableSet())
+        val primaryDone = CompletableDeferred<Unit>()
+        val jobs = java.util.Collections.synchronizedList(mutableListOf<Job>())
+
+        fun launchAttempt(host: String) {
+            jobs += launch(Dispatchers.IO) {
+                try {
+                    val bytes = fetchValidImageBytes("https://$host/$path")
+                    unfinished.remove(host)
+                    winner.complete(host to bytes)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    unfinished.remove(host)
+                    lastError.set(e)
+                    if (shouldCooldownHost(e)) Lines.markImgHostFailed(host)
+                    if (remaining.decrementAndGet() == 0) winner.complete(null)
+                } finally {
+                    if (host == wave.first()) primaryDone.complete(Unit)
+                }
             }
-            if (hedgeErr != null) last = hedgeErr
-            hosts.drop(hedgeGroup.size)
+        }
+
+        if (hedgeFirst) {
+            launchAttempt(wave.first())
+            jobs += launch(Dispatchers.IO) {
+                // Backups join after 1.5s, or immediately if the
+                // primary already failed.
+                withTimeoutOrNull(1_500L) { primaryDone.await() }
+                if (!winner.isCompleted) wave.drop(1).forEach { launchAttempt(it) }
+            }
         } else {
-            hosts
+            wave.forEach { launchAttempt(it) }
         }
-        for (wave in remainingHosts.chunked(3)) {
-            var waveErr: Exception? = null
-            val won = coroutineScope {
-                val winner = CompletableDeferred<Pair<String, ByteArray>?>()
-                val remaining = AtomicInteger(wave.size)
-                val jobs = wave.map { h ->
-                    launch(Dispatchers.IO) {
-                        try {
-                            val b = fetchValidImageBytes("https://$h/$path")
-                            winner.complete(h to b)
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: Exception) {
-                            waveErr = e
-                            if (shouldCooldownHost(e)) Lines.markImgHostFailed(h)
-                            if (remaining.decrementAndGet() == 0) winner.complete(null)
-                        }
-                    }
-                }
-                val res = winner.await()
-                jobs.forEach { it.cancel() }
-                res
-            }
-            if (won != null) {
-                Lines.promoteImgHost(won.first)
-                return won.second
-            }
-            if (waveErr != null) last = waveErr
+
+        val won = try {
+            withTimeoutOrNull(budgetMs) { winner.await() }
+        } catch (e: CancellationException) {
+            // Outer cancellation (reader left / caller gave up): the
+            // coroutineScope cancels the attempts; do not cool hosts
+            // down for our own abandonment.
+            throw e
         }
-        throw last ?: ApiException("图片加载失败")
+        if (won == null && !winner.isCompleted) {
+            // Wave budget exhausted with attempts still hanging.
+            synchronized(unfinished) { unfinished.toList() }
+                .forEach { Lines.markImgHostFailed(it) }
+            if (lastError.get() == null) {
+                lastError.set(ApiException("图片加载超时，请重试"))
+            }
+        }
+        // Cancel losers/hedge launcher: coroutineScope would otherwise
+        // wait for hanging attempts to burn their full call timeout.
+        synchronized(jobs) { jobs.toList() }.forEach { it.cancel() }
+        ImageWaveResult(won, lastError.get())
     }
 
     /** Raw JSON POST for our own worker endpoints (folder registry). */

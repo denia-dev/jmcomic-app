@@ -167,16 +167,29 @@ object WnacgStore {
         prefs = context.getSharedPreferences("wnacg.store", Context.MODE_PRIVATE)
     }
 
-    fun pageKeys(): List<String>? {
-        val raw = prefs?.getString("pageKeys", null) ?: return null
+    private fun readPageKeys(prefKey: String): List<String>? {
+        val raw = prefs?.getString(prefKey, null) ?: return null
         val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return null
         if (arr.length() != 3) return null
         return (0 until 3).map { arr.optString(it) }
             .takeIf { list -> list.all { it.length in 3..64 } }
     }
 
+    fun pageKeys(): List<String>? = readPageKeys("pageKeys")
+
+    /** Previous verified generation, kept so a bad rotation can fall
+     *  back instead of leaving the reader with only broken keys. */
+    fun previousPageKeys(): List<String>? = readPageKeys("pageKeysPrev")
+
     fun savePageKeys(keys: List<String>) {
-        prefs?.edit()?.putString("pageKeys", JSONArray(keys).toString())?.apply()
+        val p = prefs ?: return
+        val current = pageKeys()
+        if (current == keys) return
+        val edit = p.edit()
+        if (current != null) {
+            edit.putString("pageKeysPrev", JSONArray(current).toString())
+        }
+        edit.putString("pageKeys", JSONArray(keys).toString()).apply()
     }
 
     private fun comicJson(c: WnacgComic): JSONObject = JSONObject()
@@ -374,7 +387,13 @@ object WnacgClient {
      *  keyed to the site host (domain-bound anti-mirror scheme). The key
      *  domain is pinned to wnacg.com regardless of the mirror fetched
      *  from. Old-format payloads carry only page_url and are taken as-is. */
-    fun parsePageUrls(html: String, keys: List<String> = builtinKeys): List<String> {
+    /** h_sig did not match these keys: they are the wrong generation,
+     *  so the caller should refresh keys immediately instead of
+     *  retrying mirrors with the same set. */
+    class PageKeyMismatchException : Exception("页图解析失败")
+
+    fun parsePageUrls(html: String, keys: List<String> = builtinKeys,
+                      expectedPages: Int = 0): List<String> {
         val obj = extractInitData(html) ?: throw Exception("页图解析失败")
         val plainArr = obj.optJSONArray("page_url")
         val plain = if (plainArr == null) emptyList() else
@@ -394,7 +413,7 @@ object WnacgClient {
             if (keys.size != 3) throw Exception("页图解析失败")
             val expected = fnv32("${keys[0]}|${keys[2]}")
                 .toString(16).padStart(8, '0')
-            if (expected != sig.lowercase()) throw Exception("页图解析失败")
+            if (expected != sig.lowercase()) throw PageKeyMismatchException()
             val k1 = fnv32("${keys[0]}|${keys[1]}")
             for (j in 0 until enc.length()) {
                 val pair = enc.optJSONArray(j) ?: throw Exception("页图解析失败")
@@ -405,6 +424,11 @@ object WnacgClient {
                 val b64 = pair.opt(1) as? String ?: throw Exception("页图解析失败")
                 val path = decodePath(b64, k1, plain.size + j)
                     ?: throw Exception("页图解析失败")
+                // A wrong key set can occasionally decode to valid UTF-8
+                // garbage; real page paths are absolute and spaceless.
+                if (!path.startsWith("/") || path.any { it.isWhitespace() || it.isISOControl() }) {
+                    throw Exception("页图解析失败")
+                }
                 val url = httpsify(hosts[hIdx] + path)
                 if (url.isBlank()) throw Exception("页图解析失败")
                 urls.add(url)
@@ -415,6 +439,13 @@ object WnacgClient {
             throw Exception("页图解析失败")
         }
         if (urls.isEmpty()) throw Exception("页图解析失败")
+        // Total-page check from the caller: page_size is not always
+        // present, and a truncated payload must not silently open as a
+        // short book. Extra pages are tolerated (list metadata can lag
+        // behind the album), missing pages are not.
+        if (expectedPages > 0 && urls.size < expectedPages) {
+            throw Exception("页图解析失败")
+        }
         return urls
     }
 
@@ -501,20 +532,31 @@ object WnacgClient {
     private fun storedKeys(): List<String> =
         cachedKeys ?: WnacgStore.pageKeys()?.also { cachedKeys = it } ?: builtinKeys
 
+    /** Fetch a candidate key set. Candidates are NOT cached or
+     *  persisted here: a shape-valid but wrong set must not overwrite
+     *  the last verified generation. Promotion happens in
+     *  [promoteKeys] after a payload actually decrypts with them. */
     private suspend fun fetchKeys(): List<String>? {
-        val stamp = System.currentTimeMillis() / 60000
-        val body = runCatching {
+        keysFetchedAt = System.currentTimeMillis()
+        val stamp = System.currentTimeMillis() / 1000
+        val body = try {
             fetchOnce(
                 "https://my-modules.peimingliang8.workers.dev/jm/domains.json?t=$stamp",
                 callTimeoutSec = 4,
             )
-        }.getOrNull() ?: return null
-        val keys = validKeys(runCatching { JSONObject(body).optJSONArray("w") }.getOrNull())
-            ?: return null
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            return null
+        }
+        return validKeys(runCatching { JSONObject(body).optJSONArray("w") }.getOrNull())
+    }
+
+    /** A key set that just decrypted a real payload becomes the stored
+     *  generation (the one it replaces is kept as the previous one). */
+    private fun promoteKeys(keys: List<String>) {
         cachedKeys = keys
-        keysFetchedAt = System.currentTimeMillis()
         WnacgStore.savePageKeys(keys)
-        return keys
     }
 
     private suspend fun currentKeys(): List<String> {
@@ -522,30 +564,58 @@ object WnacgClient {
         return fetchKeys() ?: storedKeys()
     }
 
-    suspend fun pageUrls(aid: String): List<String> {
-        suspend fun load(keys: List<String>): List<String> {
-            val html = fetchPath(
-                path = "/photos-item-aid-$aid.html",
-                refererPath = "/photos-slide-aid-$aid.html",
-                callTimeoutSec = 10,
-                attemptsPerMirror = 2,
-                validate = {
-                    runCatching { parsePageUrls(it, keys) }.isSuccess ||
-                        runCatching { parsePageUrls(it, builtinKeys) }.isSuccess
-                },
-            )
-            return runCatching { parsePageUrls(html, keys) }
-                .getOrElse { parsePageUrls(html, builtinKeys) }
+    suspend fun pageUrls(aid: String, expectedPages: Int = 0): List<String> {
+        val html = fetchPath(
+            path = "/photos-item-aid-$aid.html",
+            refererPath = "/photos-slide-aid-$aid.html",
+            callTimeoutSec = 10,
+            attemptsPerMirror = 2,
+            // Mirror fallback is for transport/WAF failures; key
+            // generations are tried against this payload below, so a
+            // signature mismatch no longer burns every mirror first.
+            validate = { it.contains("mReader.initData(") },
+        )
+        // Try generations newest-first: fresh candidate, stored,
+        // previous, built-in. Only a set that decrypts this payload
+        // gets promoted/persisted.
+        val generations = mutableListOf<List<String>>()
+        fun addGeneration(keys: List<String>?) {
+            if (keys != null && keys !in generations) generations.add(keys)
         }
-        val keys = currentKeys()
-        return try {
-            load(keys)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Throwable) {
+        addGeneration(currentKeys())
+        addGeneration(storedKeys())
+        addGeneration(WnacgStore.previousPageKeys())
+        addGeneration(builtinKeys)
+        var lastError: Throwable? = null
+        var sawMismatch = false
+        var sawOtherFailure = false
+        for (keys in generations) {
+            try {
+                val urls = parsePageUrls(html, keys, expectedPages)
+                promoteKeys(keys)
+                return urls
+            } catch (e: PageKeyMismatchException) {
+                sawMismatch = true
+                lastError = e
+            } catch (e: Exception) {
+                // A generation got past the signature check (or the
+                // payload itself is broken): refreshing keys will not
+                // fix a truncated/malformed payload.
+                sawOtherFailure = true
+                lastError = e
+            }
+        }
+        if (sawMismatch && !sawOtherFailure) {
+            // Wrong generation: refresh immediately (bypassing the
+            // 5-minute throttle) and retry against the same payload.
             val fresh = fetchKeys()
-            if (fresh != null && fresh != keys) load(fresh) else throw e
+            if (fresh != null && fresh !in generations) {
+                val urls = parsePageUrls(html, fresh, expectedPages)
+                promoteKeys(fresh)
+                return urls
+            }
         }
+        throw (lastError ?: Exception("页图解析失败"))
     }
 
     /** Fetch raw page image bytes without decoding, so download pipelines can
@@ -977,51 +1047,69 @@ fun WnacgPagedGrid(loader: suspend (Int) -> List<WnacgComic>, router: Router, ke
     var loading by remember(key) { mutableStateOf(false) }
     var ended by remember(key) { mutableStateOf(false) }
     var error by remember(key) { mutableStateOf<String?>(null) }
-    val gridState = rememberLazyGridState()
+    // Grid state is per-key too: reusing the previous category's scroll
+    // position/layout made the load-more trigger read stale state.
+    val gridState = key(key) { rememberLazyGridState() }
     val scope = rememberCoroutineScope()
+    // loadNext runs in a scope that outlives recompositions, so read the
+    // loader/key through updated-state holders instead of capturing the
+    // values from whichever composition launched it.
+    val currentLoader by rememberUpdatedState(loader)
+    val currentKey by rememberUpdatedState(key)
 
     suspend fun loadNext() {
         if (loading || ended) return
+        val myKey = key
         loading = true
         error = null
-        val target = page + 1
         try {
-            val next = loader(target)
-            val known = items.mapTo(HashSet()) { it.aid }
-            val fresh = next.filter { it.aid !in known }
-            if (fresh.isEmpty()) {
-                // 换一批跳到不存在的页码：退到更小页码重试。
-                if (items.isEmpty() && target > 1) {
-                    page = maxOf(1, target / 2) - 1
-                    loading = false
-                    loadNext()
+            while (true) {
+                val target = page + 1
+                val next = try {
+                    currentLoader(target)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    // 换一批跳到不存在的页码：退到更小页码重试。
+                    if (items.isEmpty() && target > 1 && currentKey == myKey) {
+                        page = maxOf(1, target / 2) - 1
+                        continue
+                    }
+                    if (currentKey == myKey) error = e.message ?: "加载失败"
                     return
                 }
-                ended = true
-            }
-            items = items + fresh
-            page = target
-        } catch (e: CancellationException) { throw e }
-        catch (e: Exception) {
-            if (items.isEmpty() && target > 1) {
-                page = maxOf(1, target / 2) - 1
-                loading = false
-                loadNext()
+                // Category switched mid-flight: drop the stale page
+                // instead of appending it to the new list.
+                if (currentKey != myKey) return
+                val known = items.mapTo(HashSet()) { it.aid }
+                val fresh = next.filter { it.aid !in known }
+                if (fresh.isEmpty()) {
+                    if (items.isEmpty() && target > 1) {
+                        page = maxOf(1, target / 2) - 1
+                        continue
+                    }
+                    ended = true
+                }
+                items = items + fresh
+                page = target
                 return
             }
-            error = e.message ?: "加载失败"
+        } finally {
+            if (currentKey == myKey) loading = false
         }
-        loading = false
     }
-    LaunchedEffect(key) { if (items.isEmpty()) loadNext() }
-    val shouldLoadMore by remember {
+    LaunchedEffect(key) { if (items.isEmpty()) scope.launch { loadNext() } }
+    val shouldLoadMore by remember(key, gridState) {
         derivedStateOf {
             val info = gridState.layoutInfo
             val last = info.visibleItemsInfo.lastOrNull()?.index ?: 0
             !ended && !loading && items.isNotEmpty() && last >= items.size - 6
         }
     }
-    LaunchedEffect(shouldLoadMore) { if (shouldLoadMore) loadNext() }
+    // Launch into the composition scope, NOT this effect: loadNext flips
+    // `loading`, which flips shouldLoadMore back to false and would
+    // cancel the effect (and the in-flight page load) immediately.
+    LaunchedEffect(shouldLoadMore) { if (shouldLoadMore) scope.launch { loadNext() } }
 
     when {
         loading && items.isEmpty() -> Box(Modifier.fillMaxSize(),
@@ -1208,7 +1296,17 @@ fun WnacgDetailScreen(dest: WnacgDetailDest, router: Router) {
     // responses when the sort flips mid-flight.
     suspend fun loadComments(reset: Boolean, sort: String = commentSort) {
         if (commentsLoading && !reset) return
-        if (reset) commentGeneration++
+        if (!reset && commentPage == 0) return
+        if (reset) {
+            commentGeneration++
+            // Clear the previous sort's list up front: if this load
+            // fails, the old comments must not stay on screen under the
+            // new sort, and a later load-more must not append the new
+            // sort's next page onto the old sort's list.
+            comments = emptyList()
+            commentPage = 0
+            commentsEnded = false
+        }
         val generation = commentGeneration
         commentsLoading = true
         commentsFailed = false
@@ -1636,17 +1734,19 @@ fun WnacgUploaderScreen(dest: WnacgUploaderDest, router: Router) {
             items = items + fresh
         } catch (e: CancellationException) { throw e }
         catch (e: Exception) { loadFailed = true }
-        loading = false
+        finally { loading = false }
     }
-    LaunchedEffect(dest.uid) { if (items.isEmpty()) loadMore() }
-    val shouldLoadMore by remember {
+    LaunchedEffect(dest.uid) { if (items.isEmpty()) scope.launch { loadMore() } }
+    val shouldLoadMore by remember(dest.uid) {
         derivedStateOf {
             val info = gridState.layoutInfo
             val last = info.visibleItemsInfo.lastOrNull()?.index ?: 0
             !ended && !loading && items.isNotEmpty() && last >= items.size - 6
         }
     }
-    LaunchedEffect(shouldLoadMore) { if (shouldLoadMore) loadMore() }
+    // Same self-cancellation guard as WnacgPagedGrid: flipping `loading`
+    // flips shouldLoadMore, which must not cancel the in-flight load.
+    LaunchedEffect(shouldLoadMore) { if (shouldLoadMore) scope.launch { loadMore() } }
 
     Column(Modifier.fillMaxSize()) {
         TopBar(title = dest.name.ifEmpty { "上传者作品" }) { router.pop() }
@@ -1715,7 +1815,7 @@ fun WnacgReaderScreen(dest: WnacgReaderDest, router: Router) {
     suspend fun load() {
         loadFailed = false
         try {
-            urls = WnacgClient.pageUrls(comic.aid)
+            urls = WnacgClient.pageUrls(comic.aid, expectedPages = comic.pages)
             currentPage = dest.startPage.coerceIn(1, maxOf(1, urls.size))
             WnacgStore.record(comic, currentPage)
             ReadingStats.recordChapter("wnacg-${comic.aid}", "wnacg-${comic.aid}")
