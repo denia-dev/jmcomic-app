@@ -387,7 +387,8 @@ object DownloadManager {
     fun coverOf(context: Context, file: File): String =
         metaObj(context, file)?.optString("cover") ?: ""
 
-    data class ChapterMark(val title: String, val startPage: Int, val pageCount: Int)
+    data class ChapterMark(val title: String, val startPage: Int, val pageCount: Int,
+                           val chapterId: String = "")
 
     fun chaptersOf(context: Context, file: File): List<ChapterMark> {
         val arr = metaObj(context, file)?.optJSONArray("chapters") ?: return emptyList()
@@ -397,9 +398,90 @@ object DownloadManager {
             val t = o.optString("t").trim()
             val p = o.optInt("p", -1)
             val c = o.optInt("c", 0)
-            if (t.isNotEmpty() && p >= 0) out.add(ChapterMark(t, p, c))
+            if (t.isNotEmpty() && p >= 0) out.add(ChapterMark(t, p, c, o.optString("id")))
         }
         return if (out.size > 1) out else emptyList()
+    }
+
+    /** All chapter marks incl. single-chapter (progress sync); chaptersOf
+     *  stays >1-only for the directory UI. */
+    fun chaptersAllOf(context: Context, file: File): List<ChapterMark> {
+        val arr = metaObj(context, file)?.optJSONArray("chapters") ?: return emptyList()
+        val out = mutableListOf<ChapterMark>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val t = o.optString("t").trim(); val pg = o.optInt("p", -1)
+            if (t.isNotEmpty() && pg >= 0)
+                out.add(ChapterMark(t, pg, o.optInt("c", 0), o.optString("id")))
+        }
+        return out
+    }
+
+    /** Downloaded progress shares the online store: JM -> ReadHistory
+     *  (albumId -> chapterId+page), wnacg -> WnacgStore history page.
+     *  Only files inside the downloads dir sync; external PDFs keep a
+     *  local fallback page in meta. Deleting a download never clears
+     *  the shared online progress. */
+    private fun isDownloadFile(context: Context, file: File): Boolean =
+        runCatching { file.canonicalFile.parentFile == dir(context).canonicalFile }
+            .getOrDefault(false)
+
+    fun restorePdfPage(context: Context, file: File, pageCount: Int): Int {
+        if (pageCount <= 0) return 0
+        val fallback = metaObj(context, file)?.optInt("pdfPage", -1) ?: -1
+        if (!isDownloadFile(context, file))
+            return fallback.coerceIn(0, pageCount - 1).takeIf { fallback >= 0 } ?: 0
+        val albumId = albumIdOf(context, file)
+        if (sourceOf(context, file) == "wnacg" || albumId.startsWith("wnacg-")) {
+            WnacgStore.init(context)
+            val pg = WnacgStore.lastPage(albumId.removePrefix("wnacg-"))
+            if (pg != null) return (pg - 1).coerceIn(0, pageCount - 1)
+        } else {
+            ReadHistory.init(context)
+            val e = ReadHistory.entryFor(albumId)
+            if (e != null) {
+                val marks = chaptersAllOf(context, file)
+                val mark = marks.firstOrNull { it.chapterId.isNotEmpty() && it.chapterId == e.chapterId }
+                    ?: marks.firstOrNull { it.title == e.chapterId }
+                if (mark != null) {
+                    val within = (e.page - 1).coerceAtLeast(0)
+                    val cap = if (mark.pageCount > 0) mark.pageCount - 1 else within
+                    return (mark.startPage + minOf(within, cap)).coerceIn(0, pageCount - 1)
+                }
+                if (marks.isEmpty() && fallback >= 0)
+                    return fallback.coerceIn(0, pageCount - 1)
+            }
+        }
+        return if (fallback >= 0) fallback.coerceIn(0, pageCount - 1) else 0
+    }
+
+    fun savePdfProgress(context: Context, file: File, page: Int, pageCount: Int) {
+        if (pageCount <= 0) return
+        val pg = page.coerceIn(0, pageCount - 1)
+        // Local fallback page (old downloads without chapter marks).
+        metaObj(context, file)?.let { obj ->
+            obj.put("pdfPage", pg)
+            meta(context).edit().putString(file.name, obj.toString()).apply()
+        }
+        if (!isDownloadFile(context, file)) return
+        val albumId = albumIdOf(context, file)
+        val title = titleOf(context, file)
+        if (sourceOf(context, file) == "wnacg" || albumId.startsWith("wnacg-")) {
+            WnacgStore.init(context)
+            val aid = albumId.removePrefix("wnacg-")
+            val cur = WnacgStore.history().firstOrNull { it.aid == aid }
+            WnacgStore.recordProgress(
+                WnacgComic(aid, title, coverOf(context, file),
+                    cur?.pages ?: pageCount, ""), pg + 1)
+        } else {
+            val marks = chaptersAllOf(context, file)
+            val mark = marks.lastOrNull { it.startPage <= pg } ?: marks.firstOrNull()
+            if (mark != null && mark.chapterId.isNotEmpty()) {
+                ReadHistory.init(context)
+                ReadHistory.record(albumId, title, mark.chapterId,
+                    pg - mark.startPage + 1)
+            }
+        }
     }
 
     fun pagesOf(context: Context, file: File): Int =
@@ -417,13 +499,14 @@ object DownloadManager {
         if (category.isNotEmpty() && obj.optString("category").isEmpty()) {
             obj.put("category", category)
         }
-        if (chapters.size > 1) {
+        if (chapters.isNotEmpty()) {
             val arr = org.json.JSONArray()
             chapters.forEach { ch ->
                 arr.put(JSONObject()
                     .put("t", ch.title)
                     .put("p", ch.startPage)
-                    .put("c", ch.pageCount))
+                    .put("c", ch.pageCount)
+                    .put("id", ch.chapterId))
             }
             obj.put("chapters", arr)
         } else {
@@ -622,7 +705,7 @@ object DownloadManager {
                             while (result == null && attempt < 3) {
                                 attempt++
                                 try {
-                                    val arr = JmApi.chapter(cid).optJSONArray("images")
+                                    val arr = JmApi.chapter(cid, preferSingleHost = true).optJSONArray("images")
                                     result = (0 until (arr?.length() ?: 0))
                                         .map { arr!!.optString(it) }
                                 } catch (e: Exception) {
@@ -649,7 +732,7 @@ object DownloadManager {
             val chapterMarks = mutableListOf<ChapterMark>()
             chapters.zip(chapterImages).forEach { (ref, files) ->
                 if (files.isNotEmpty()) {
-                    chapterMarks.add(ChapterMark(ref.second, pages.size, files.size))
+                    chapterMarks.add(ChapterMark(ref.second, pages.size, files.size, ref.first))
                     files.forEach { pages.add(ref.first to it) }
                 }
             }
@@ -659,7 +742,7 @@ object DownloadManager {
                     decode = { raw -> Descramble.decode(raw, cid, f) },
                 )
             }
-            ResolvedBook(jobs, if (chapterMarks.size > 1) chapterMarks else emptyList())
+            ResolvedBook(jobs, chapterMarks)
         }
         return "started"
     }

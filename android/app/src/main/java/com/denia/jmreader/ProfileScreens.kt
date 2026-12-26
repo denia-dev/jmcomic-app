@@ -397,7 +397,7 @@ fun FavoritesSection(router: Router, account: AccountStore, library: LibraryStor
                 while (!drained && page <= 100) {
                     var more: List<JmApi.Album>? = null
                     for (attempt in 0..2) {
-                        try { more = JmApi.favorites(page, folderId).second; break }
+                        try { more = JmApi.favorites(page, folderId, preferSingleHost = true).second; break }
                         catch (e: Exception) {
                             if (attempt < 2) delay(300)
                         }
@@ -768,11 +768,18 @@ fun DetailScreen(dest: DetailDest, router: Router, account: AccountStore, librar
                         }
                     }
                     Spacer(Modifier.height(16.dp))
-                    Button(onClick = { if (chapters.isNotEmpty()) router.push(ReaderDest(chapters.first().first, name, dest.id)) },
+                    val resume = ReadHistory.entryFor(dest.id)
+                    val resumeChapter = resume?.let { e ->
+                        chapters.firstOrNull { it.first == e.chapterId } }
+                    Button(onClick = {
+                        val target = resumeChapter ?: chapters.firstOrNull()
+                        if (target != null) router.push(ReaderDest(target.first, name, dest.id,
+                            startPage = if (resumeChapter != null) resume!!.page else 1))
+                    },
                         modifier = Modifier.fillMaxWidth().height(50.dp),
                         shape = RoundedCornerShape(14.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = Pink)) {
-                        Text("开始阅读", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                        Text(if (resumeChapter != null) "继续阅读" else "开始阅读", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold)
                     }
                     Spacer(Modifier.height(10.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {

@@ -181,7 +181,7 @@ object WnacgStore {
         list.add(0, WnacgHistoryEntry(comic.aid, comic.title, comic.cover,
             comic.pages, maxOf(1, page), System.currentTimeMillis()))
         val arr = JSONArray()
-        list.take(100).forEach { e ->
+        list.take(200).forEach { e ->
             arr.put(JSONObject().put("aid", e.aid).put("title", e.title)
                 .put("cover", e.cover).put("pages", e.pages)
                 .put("page", e.page).put("time", e.time))
@@ -189,6 +189,9 @@ object WnacgStore {
         prefs?.edit()?.putString("history", arr.toString())?.apply()
         revision++
     }
+
+    /** Downloaded/online shared progress entry point. */
+    fun recordProgress(comic: WnacgComic, page: Int) = record(comic, page)
 
     fun lastPage(aid: String): Int? = history().firstOrNull { it.aid == aid }?.page
 }

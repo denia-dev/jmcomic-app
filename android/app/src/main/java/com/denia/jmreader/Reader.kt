@@ -343,7 +343,7 @@ fun ReaderScreen(dest: ReaderDest, router: Router) {
             preloadJob?.cancel()
             preloadJob = preloadScope.launch {
                 try {
-                    val nch = JmApi.chapter(next.first)
+                    val nch = JmApi.chapter(next.first, preferSingleHost = true)
                     ReaderDataCache.put(next.first, nch)
                     val nimgs = nch.optJSONArray("images")
                     val nfiles = (0 until (nimgs?.length() ?: 0)).map { nimgs!!.optString(it) }

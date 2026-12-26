@@ -52,6 +52,8 @@ class LibraryStore(context: Context) {
     /** Raw favorite timestamps (millis) for the user backup export. */
     fun favDatesSnapshot(): Map<String, Long> = favDates()
 
+    fun entryFor(albumId: String): Entry? = entries.firstOrNull { it.albumId == albumId }
+
     /** Backup restore (iOS semantics): favorites union — an album present
      *  in both keeps the copy with the newer favorite date. */
     fun restoreFromBackup(favs: List<JmApi.Album>, datesMs: Map<String, Long>) {
@@ -353,7 +355,7 @@ object BlockTags {
      *  stay uncached and retry another time. */
     private suspend fun learnOne(id: String) {
         try {
-            val d = JmApi.album(id)
+            val d = JmApi.album(id, preferSingleHost = true)
             val t = d.optJSONArray("tags")
             val tags = mutableListOf<String>()
             if (t != null) for (i in 0 until t.length()) tags.add(t.optString(i))
@@ -427,7 +429,7 @@ object BlockTags {
             for (id in batch) {
                 sem.withPermit {
                     try {
-                        val d = JmApi.album(id)
+                        val d = JmApi.album(id, preferSingleHost = true)
                         val t = d.optJSONArray("tags")
                         val tags = mutableListOf<String>()
                         if (t != null) for (i in 0 until t.length()) tags.add(t.optString(i))
@@ -475,7 +477,7 @@ object ReadHistory {
     fun record(albumId: String, title: String, chapterId: String, page: Int) {
         if (albumId.isEmpty() || chapterId.isEmpty()) return
         val e = Entry(albumId, title, chapterId, page, System.currentTimeMillis())
-        entries = (listOf(e) + entries.filter { it.albumId != albumId }).take(50)
+        entries = (listOf(e) + entries.filter { it.albumId != albumId }).take(200)
         persist()
     }
 
@@ -489,7 +491,7 @@ object ReadHistory {
             val cur = byId[e.albumId]
             if (cur == null || e.ts > cur.ts) byId[e.albumId] = e
         }
-        entries = byId.values.sortedByDescending { it.ts }.take(50)
+        entries = byId.values.sortedByDescending { it.ts }.take(200)
         persist()
     }
 

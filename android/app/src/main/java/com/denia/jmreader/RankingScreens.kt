@@ -52,7 +52,7 @@ fun RankingContent(router: Router) {
                     chunk.map { id ->
                         async {
                             try {
-                                val d = JmApi.album(id)
+                                val d = JmApi.album(id, preferSingleHost = true)
                                 id to (d.optString("total_views") to d.optString("likes"))
                             } catch (e: Exception) { null }
                         }
