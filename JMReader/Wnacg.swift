@@ -63,6 +63,29 @@ struct WnacgTag: Identifiable, Equatable {
     var id: String { path }
 }
 
+struct WnacgReply: Identifiable, Equatable {
+    var cid: String
+    var name: String
+    var replyTo: String
+    var text: String
+    var time: String
+    var up: Int
+    var id: String { cid }
+}
+
+struct WnacgComment: Identifiable, Equatable {
+    var cid: String
+    var name: String
+    var avatar: String
+    var text: String
+    var time: String
+    var up: Int
+    var down: Int
+    var replies: [WnacgReply] = []
+    var id: String { cid }
+    var avatarURL: URL? { avatar.isEmpty ? nil : URL(string: avatar) }
+}
+
 struct WnacgDetailInfo {
     var categoryID: Int?
     var categoryName: String = ""
@@ -188,6 +211,14 @@ final class WnacgClient {
     func detail(aid: String) async throws -> WnacgDetailInfo {
         let html = try await fetch("\(base)/photos-index-aid-\(aid).html")
         return Self.parseDetail(html)
+    }
+
+    /// Read-only comments, 10 per page. sort: "hot" or "new".
+    func comments(aid: String, sort: String, page: Int) async throws -> [WnacgComment] {
+        let html = try await fetch(
+            "\(base)/?ctl=comment&act=frag&aid=\(aid)&sort=\(sort)&page=\(page)",
+            referer: "\(base)/photos-index-aid-\(aid).html", timeout: 15)
+        return Self.parseComments(html)
     }
 
     /// Uploader works list; pagination is cursor-based on the site
@@ -434,6 +465,61 @@ final class WnacgClient {
                                   .trimmingCharacters(in: .whitespacesAndNewlines),
                               cover: cover, pages: 0, date: "")
         }.filter { !$0.title.isEmpty }
+    }
+
+
+    static func parseComments(_ html: String) -> [WnacgComment] {
+        if html.contains("plEmpty") { return [] }
+        var out: [WnacgComment] = []
+        for chunk in html.components(separatedBy: "class=\"plItem\"").dropFirst() {
+            guard let cid = firstMatch(#"data-id="(\d+)""#, in: chunk) else { continue }
+            var avatar = firstMatch(#"class="plAv" src="([^"]+)""#, in: chunk) ?? ""
+            if avatar.hasPrefix("//") { avatar = "https:" + avatar }
+            else if !avatar.isEmpty && !avatar.hasPrefix("http") {
+                avatar = "https://www.wnacg.com/" + avatar
+            }
+            let name = stripTags(firstMatch(#"class="plName">([\s\S]*?)</div>"#, in: chunk) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let text = stripTags(firstMatch(#"class="plText">([\s\S]*?)</div>"#, in: chunk) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if name.isEmpty && text.isEmpty { continue }
+            let time = stripTags(firstMatch(#"class="plTime">([^<]+)</span>"#, in: chunk) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let up = Int(firstMatch(#"class="plUp"[\s\S]*?<i>(\d+)</i>"#, in: chunk) ?? "") ?? 0
+            let down = Int(firstMatch(#"class="plDown"[\s\S]*?<i>(\d+)</i>"#, in: chunk) ?? "") ?? 0
+            // Hot replies only; plReFull repeats them, so stop before it.
+            var replies: [WnacgReply] = []
+            if let hot = chunk.components(separatedBy: "plReHot").dropFirst().first {
+                let scope = hot.components(separatedBy: "plReFull").first ?? hot
+                for r in scope.components(separatedBy: "class=\"plRe\"").dropFirst() {
+                    guard let rid = firstMatch(#"data-id="(\d+)""#, in: r) else { continue }
+                    let rName = stripTags(firstMatch(#"class="plName">([\s\S]*?)</span>"#, in: r) ?? "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    let replyTo = stripTags(firstMatch(#"@([^<]+)</em>"#, in: r) ?? "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    var rText = r
+                    if let meta = rText.range(of: "class=\"plMeta\"") {
+                        rText = String(rText[..<meta.lowerBound])
+                    }
+                    rText = stripTags(rText)
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    // Strip leading "name 回覆 @x：" prefix.
+                    if let colon = rText.range(of: "：") {
+                        rText = String(rText[colon.upperBound...])
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                    if rName.isEmpty && rText.isEmpty { continue }
+                    let rTime = stripTags(firstMatch(#"class="plTime">([^<]+)</span>"#, in: r) ?? "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    let rUp = Int(firstMatch(#"class="plUp"[\s\S]*?<i>(\d+)</i>"#, in: r) ?? "") ?? 0
+                    replies.append(WnacgReply(cid: rid, name: rName, replyTo: replyTo,
+                                              text: rText, time: rTime, up: rUp))
+                }
+            }
+            out.append(WnacgComment(cid: cid, name: name, avatar: avatar, text: text,
+                                    time: time, up: up, down: down, replies: replies))
+        }
+        return out
     }
 
     static func parseUserList(_ html: String) -> [WnacgComic] {
@@ -926,6 +1012,12 @@ struct WnacgDetailView: View {
     @State private var tagRoute: WnacgTag?
     @State private var uploaderRoute: String?
     @State private var idCopied = false
+    @State private var comments: [WnacgComment] = []
+    @State private var commentSort = "hot"
+    @State private var commentPage = 0
+    @State private var commentsLoading = false
+    @State private var commentsEnded = false
+    @State private var commentsFailed = false
 
     var body: some View {
         ScrollView {
@@ -957,6 +1049,7 @@ struct WnacgDetailView: View {
                     }
                     downloadButton
                     if let info { detailMeta(info) }
+                    commentsSection
                 }
                 .padding(.horizontal, 16).padding(.vertical, 14)
             }
@@ -996,6 +1089,125 @@ struct WnacgDetailView: View {
             if info == nil {
                 info = try? await WnacgClient.shared.detail(aid: comic.aid)
             }
+            if commentPage == 0 { await loadComments(reset: true) }
+        }
+    }
+
+
+    @ViewBuilder
+    private var commentsSection: some View {
+        HStack {
+            sectionHeader("评论")
+            Spacer()
+            Picker("", selection: $commentSort) {
+                Text("热门").tag("hot")
+                Text("最新").tag("new")
+            }
+            .pickerStyle(.segmented)
+            .frame(width: 132)
+            .onChange(of: commentSort) { _ in
+                Task { await loadComments(reset: true) }
+            }
+        }
+        if commentsLoading && comments.isEmpty {
+            HStack(spacing: 8) {
+                ProgressView()
+                Text("加载评论中…").font(.subheadline).foregroundColor(.secondary)
+            }
+        } else if commentsFailed && comments.isEmpty {
+            Button { Task { await loadComments(reset: true) } } label: {
+                Text("评论加载失败，点此重试")
+                    .font(.subheadline).foregroundColor(accentPink)
+            }
+            .buttonStyle(.plain)
+        } else if comments.isEmpty {
+            Text("还没有评论").font(.subheadline).foregroundColor(.secondary)
+        } else {
+            ForEach(comments) { c in commentRow(c) }
+            if !commentsEnded {
+                Button { Task { await loadComments(reset: false) } } label: {
+                    if commentsLoading {
+                        ProgressView()
+                    } else {
+                        Text("加载更多评论").font(.subheadline.weight(.medium))
+                    }
+                }
+                .foregroundColor(accentPink)
+                .frame(maxWidth: .infinity).padding(.vertical, 10)
+                .background(Color(.secondarySystemBackground)).cornerRadius(12)
+                .buttonStyle(.plain)
+                .disabled(commentsLoading)
+            }
+        }
+    }
+
+    private func commentRow(_ c: WnacgComment) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            WnacgImage(url: c.avatarURL)
+                .frame(width: 36, height: 36)
+                .clipShape(Circle())
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text(c.name).font(.subheadline.weight(.semibold))
+                    if !c.time.isEmpty {
+                        Text(c.time).font(.caption).foregroundColor(.secondary)
+                    }
+                }
+                if !c.text.isEmpty {
+                    Text(c.text).font(.subheadline)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                HStack(spacing: 14) {
+                    Label("\(c.up)", systemImage: "hand.thumbsup")
+                    Label("\(c.down)", systemImage: "hand.thumbsdown")
+                }
+                .font(.caption).foregroundColor(.secondary)
+                if !c.replies.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(c.replies) { r in
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(r.replyTo.isEmpty ? r.name : "\(r.name) 回复 @\(r.replyTo)")
+                                    .font(.caption.weight(.semibold))
+                                if !r.text.isEmpty {
+                                    Text(r.text).font(.caption)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                HStack(spacing: 10) {
+                                    if !r.time.isEmpty { Text(r.time) }
+                                    Label("\(r.up)", systemImage: "hand.thumbsup")
+                                }
+                                .font(.caption2).foregroundColor(.secondary)
+                            }
+                        }
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color(.secondarySystemBackground))
+                    .cornerRadius(10)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func loadComments(reset: Bool) async {
+        if commentsLoading { return }
+        commentsLoading = true
+        commentsFailed = false
+        defer { commentsLoading = false }
+        let next = reset ? 1 : commentPage + 1
+        do {
+            let items = try await WnacgClient.shared.comments(
+                aid: comic.aid, sort: commentSort, page: next)
+            if reset { comments = items } else {
+                let seen = Set(comments.map(\.cid))
+                comments += items.filter { !seen.contains($0.cid) }
+            }
+            commentPage = next
+            commentsEnded = items.count < 10
+        } catch {
+            commentsFailed = true
         }
     }
 
