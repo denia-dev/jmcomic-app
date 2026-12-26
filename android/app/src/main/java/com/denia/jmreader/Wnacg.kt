@@ -373,6 +373,7 @@ object WnacgClient {
             "/?ctl=comment&act=frag&aid=$aid&sort=$sort&page=$page",
             refererPath = "/photos-index-aid-$aid.html",
             callTimeoutSec = 15,
+            validate = { it.contains("plItem") || it.contains("plEmpty") },
         ))
 
     /** Uploader works list; pagination is cursor-based on the site
@@ -771,7 +772,7 @@ object WnacgClient {
             }.filter { it.title.isNotEmpty() }.toList()
 
     fun parseComments(html: String): List<WnacgComment> {
-        if (html.contains("plEmpty")) return emptyList()
+        if (!html.contains("plItem") && html.contains("plEmpty")) return emptyList()
         val out = mutableListOf<WnacgComment>()
         for (chunk in html.split("class=\"plItem\"").drop(1)) {
             val cid = firstMatch("""data-id="(\d+)"""", chunk) ?: continue
