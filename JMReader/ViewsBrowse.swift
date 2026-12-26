@@ -1471,6 +1471,9 @@ struct DetailView: View {
                             Text(d.description).font(.subheadline).foregroundColor(.secondary)
                                 .padding(.horizontal, 16).padding(.vertical, 14)
                         }
+                        if !d.related.isEmpty {
+                            relatedSection(d)
+                        }
                     }
                 }
             } else if loadFailed {
@@ -1737,6 +1740,40 @@ struct DetailView: View {
                 Divider().padding(.leading, 16)
             }
         }
+    }
+
+    /// Related recommendations from the album payload, laid out like the
+    /// wnacg detail page's recommendation grid.
+    @ViewBuilder
+    private func relatedSection(_ d: AlbumDetail) -> some View {
+        HStack(spacing: 6) {
+            RoundedRectangle(cornerRadius: 2)
+                .fill(accentPink).frame(width: 3, height: 14)
+            Text("相关推荐").font(.subheadline.weight(.bold))
+        }
+        .padding(.horizontal, 16).padding(.top, 14).padding(.bottom, 10)
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10),
+                                 count: 3), spacing: 14) {
+            ForEach(d.related) { item in
+                NavigationLink {
+                    DetailView(albumId: item.id)
+                } label: {
+                    VStack(alignment: .leading, spacing: 5) {
+                        RemoteImage(path: ImagePipe.coverPath(albumId: item.id), targetWidth: 400)
+                            .aspectRatio(3 / 4, contentMode: .fill)
+                            .clipped().cornerRadius(8)
+                        Text(item.name)
+                            .font(.caption.weight(.medium))
+                            .foregroundColor(.primary)
+                            .lineLimit(2, reservesSpace: true)
+                            .multilineTextAlignment(.leading)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 16).padding(.bottom, 20)
     }
 
     private func load() async {

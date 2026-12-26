@@ -108,6 +108,7 @@ struct AlbumDetail {
     var totalPhotos: Int
     var isFavorite: Bool
     var chapters: [ChapterRef]   // empty for one-shots
+    var related: [Comic]         // related_list from the album payload
 
     init(dict d: [String: Any]) {
         id = anyString(d["id"])
@@ -135,6 +136,9 @@ struct AlbumDetail {
             }
         }
         chapters = chs.sorted { $0.sort < $1.sort }
+        let rawRelated = (d["related_list"] as? [Any]) ?? []
+        related = rawRelated.compactMap { ($0 as? [String: Any]).map(Comic.init(dict:)) }
+            .filter { !$0.id.isEmpty && !$0.name.isEmpty && $0.id != id }
     }
 
     /// Chapter id to open when the user taps "start reading" with no progress.
