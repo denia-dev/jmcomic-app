@@ -56,6 +56,10 @@ struct DownloadedChapterMark: Codable, Hashable, Identifiable {
     /// 0-based page index in the merged PDF.
     var startPage: Int
     var pageCount: Int
+    /// Online chapter id this section came from; nil for wnacg and
+    /// records written by older builds. Lets downloaded and online
+    /// reading share one progress entry.
+    var chapterId: String? = nil
     var id: String { "\(startPage)-\(title)" }
 }
 
@@ -297,10 +301,10 @@ final class DownloadManager: ObservableObject {
         job.phase = "获取章节列表…"
         do {
             // Build a source-agnostic plan: sections of page fetches.
-            var plan: [(name: String, pages: [PageFetch])] = []
+            var plan: [(name: String, chapterId: String?, pages: [PageFetch])] = []
             if job.source == "wnacg" {
                 let urls = try await WnacgClient.shared.pageURLs(aid: job.sourceId)
-                plan = [(job.title, urls.map { url in
+                plan = [(job.title, nil, urls.map { url in
                     PageFetch { await WnacgImageLoader.shared.loadJPEGData(url) }
                 })]
             } else {
@@ -313,7 +317,7 @@ final class DownloadManager: ObservableObject {
                     if Task.isCancelled { throw CancellationError() }
                     let cd = try await JMClient.shared.chapter(id: ch.id)
                     let chapId = ch.id
-                    plan.append((ch.name, cd.images.map { file in
+                    plan.append((ch.name, ch.id, cd.images.map { file in
                         PageFetch {
                             let stem = (file as NSString).deletingPathExtension
                             let num = ImagePipe.splitNum(chapterId: chapId, stem: stem)
@@ -398,7 +402,7 @@ final class DownloadManager: ObservableObject {
                 }
                 let added = entries.count - startPage
                 if added > 0 {
-                    chapterMarks.append(DownloadedChapterMark(title: item.name, startPage: startPage, pageCount: added))
+                    chapterMarks.append(DownloadedChapterMark(title: item.name, startPage: startPage, pageCount: added, chapterId: item.chapterId))
                 }
             }
 
@@ -426,7 +430,7 @@ final class DownloadManager: ObservableObject {
                                         date: Date().timeIntervalSince1970,
                                         source: job.source,
                                         cover: job.cover.isEmpty ? nil : job.cover,
-                                        chapterMarks: chapterMarks.count > 1 ? chapterMarks : nil))
+                                        chapterMarks: chapterMarks.isEmpty ? nil : chapterMarks))
             store.setCategory(job.category, for: job.albumId)
             job.state = .done
             job.phase = "完成"
@@ -495,7 +499,7 @@ struct DownloadsView: View {
                             .padding(.vertical, 2)
                             .background {
                                 if rec.fileURL.pathExtension.lowercased() == "pdf" {
-                                    NavigationLink(destination: LocalPdfView(url: rec.fileURL, title: rec.title, chapters: rec.chapterMarks ?? [])) {
+                                    NavigationLink(destination: LocalPdfView(url: rec.fileURL, title: rec.title, chapters: rec.chapterMarks ?? [], record: rec)) {
                                         EmptyView()
                                     }
                                     .opacity(0)

@@ -549,7 +549,7 @@ struct ReaderView: View {
         guard !chapterId.isEmpty else { return }
         library.saveProgress(albumId: route.albumId, chapterId: chapterId,
                              chapterName: chapterName, page: currentPage,
-                             albumName: route.albumName)
+                             albumName: route.albumName, chapterIndex: chapterIndex)
     }
 
     private func prefetch(after idx: Int) {

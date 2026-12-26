@@ -1646,8 +1646,15 @@ struct DetailView: View {
 
     private func readButton(_ d: AlbumDetail) -> some View {
         let prog = library.progressFor(albumId: d.id)
-        let targetChapter = prog?.chapterId ?? d.firstChapterId
-        let targetPage = (prog != nil && prog!.chapterId == targetChapter) ? prog!.page : 0
+        // Progress may come from the downloaded reader, where older
+        // downloads know the chapter only by position or title.
+        let matched = prog.flatMap { p in
+            d.chapters.first { $0.id == p.chapterId }
+                ?? p.chapterIndex.flatMap { d.chapters.indices.contains($0) ? d.chapters[$0] : nil }
+                ?? d.chapters.first { $0.name == p.chapterName }
+        }
+        let targetChapter = matched?.id ?? prog?.chapterId ?? d.firstChapterId
+        let targetPage = matched != nil ? prog!.page : 0
         let route = ReaderRoute(albumId: d.id, albumName: d.name, chapters: d.chapters,
                                 startChapterId: targetChapter, startPage: targetPage)
         return Button { readerRoute = route } label: {

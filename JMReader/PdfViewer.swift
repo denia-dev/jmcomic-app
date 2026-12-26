@@ -9,6 +9,11 @@ struct LocalPdfView: View {
     let url: URL
     let title: String
     var chapters: [DownloadedChapterMark] = []
+    /// Set for downloaded books: reading progress is shared with the
+    /// online reader (same chapter+page entry), so either side
+    /// resumes where the other stopped. Nil for imported PDFs.
+    var record: DownloadedRecord? = nil
+    @EnvironmentObject var library: LibraryStore
     @Environment(\.dismiss) private var dismiss
 
     @State private var showChrome = true
@@ -20,6 +25,9 @@ struct LocalPdfView: View {
     @State private var jumpTarget: Int?
     @State private var sliderEditing = false
     @State private var sliderEditEndedAt = Date.distantPast
+    @State private var didRestore = false
+    @State private var lastSavedPage = -1
+    @State private var restoreGuardUntil = Date.distantPast
     @AppStorage("reader.mode") private var readerMode = "scroll"   // scroll | page
     @AppStorage("reader.brightness") private var readerBrightness = 1.0
     private var paged: Bool { readerMode == "page" }
@@ -92,8 +100,101 @@ struct LocalPdfView: View {
         }
         .onChange(of: currentPage) { page in
             if !sliderEditing { sliderValue = Double(page) }
+            saveProgress(page: page)
+        }
+        .onChange(of: pageCount) { count in
+            guard count > 0, !didRestore else { return }
+            didRestore = true
+            if let start = resumePage(), start > 0 {
+                // PDFView may briefly report page 0 before the jump
+                // lands; don't let that overwrite the saved progress.
+                restoreGuardUntil = Date().addingTimeInterval(1.5)
+                currentPage = start
+                sliderValue = Double(start)
+                jumpTarget = start
+            }
+        }
+        .onDisappear {
+            saveProgress(page: currentPage)
+            library.noteProgressChanged()
         }
         .onChange(of: showChrome) { if !$0 { showBrightness = false } }
+    }
+
+    /// Absolute PDF page to resume at, from the shared progress:
+    /// wnacg history page, else the downloaded page if reading last
+    /// happened here, else the online chapter+page mapped through
+    /// the chapter marks (matched by chapter id, list position, or
+    /// title, so older downloads without chapter ids still sync).
+    private func resumePage() -> Int? {
+        guard let record, pageCount > 0 else { return nil }
+        if record.isWnacg {
+            let aid = String(record.albumId.dropFirst("wnacg-".count))
+            guard let page = WnacgStore.lastPage(aid: aid) else { return nil }
+            return min(max(page - 1, 0), pageCount - 1)
+        }
+        guard let prog = library.progressFor(albumId: record.albumId) else { return nil }
+        if let pdfPage = prog.pdfPage {
+            return min(max(pdfPage, 0), pageCount - 1)
+        }
+        let marks = chapters.filter { $0.startPage >= 0 && $0.startPage < pageCount }
+        if let idx = marks.firstIndex(where: { $0.chapterId != nil && $0.chapterId == prog.chapterId })
+            ?? prog.chapterIndex.flatMap({ marks.indices.contains($0) ? $0 : nil })
+            ?? marks.firstIndex(where: { $0.title == prog.chapterName }) {
+            let mark = marks[idx]
+            let within = min(max(prog.page, 0), max(mark.pageCount - 1, 0))
+            return min(mark.startPage + within, pageCount - 1)
+        }
+        // Single-chapter book without marks: online page is absolute.
+        if record.chapters <= 1 {
+            return min(max(prog.page, 0), pageCount - 1)
+        }
+        return nil
+    }
+
+    private func saveProgress(page: Int) {
+        guard let record, didRestore, pageCount > 0, page != lastSavedPage else { return }
+        if page == 0, Date() < restoreGuardUntil { return }
+        lastSavedPage = page
+        if record.isWnacg {
+            let aid = String(record.albumId.dropFirst("wnacg-".count))
+            WnacgStore.record(comic: WnacgComic(aid: aid, title: record.title,
+                                                cover: record.cover ?? "",
+                                                pages: record.pages, date: ""),
+                              page: page + 1)
+            return
+        }
+        let marks = chapters.filter { $0.startPage >= 0 && $0.startPage < pageCount }
+        if let idx = marks.lastIndex(where: { $0.startPage <= page }) {
+            let mark = marks[idx]
+            let existing = library.progressFor(albumId: record.albumId)
+            // Older downloads carry no chapter id: keep the online one
+            // when it points at this same chapter, so online resume
+            // stays exact; position+title still sync the rest.
+            let chapterId = mark.chapterId
+                ?? ((existing?.chapterIndex == idx || existing?.chapterName == mark.title)
+                    ? (existing?.chapterId ?? "") : "")
+            library.saveProgress(albumId: record.albumId, chapterId: chapterId,
+                                 chapterName: mark.title, page: page - mark.startPage,
+                                 albumName: record.title, chapterIndex: idx, pdfPage: page)
+        } else if record.chapters <= 1 {
+            let existing = library.progressFor(albumId: record.albumId)
+            library.saveProgress(albumId: record.albumId,
+                                 chapterId: existing?.chapterId ?? record.albumId,
+                                 chapterName: existing?.chapterName ?? record.title,
+                                 page: page, albumName: record.title,
+                                 chapterIndex: 0, pdfPage: page)
+        } else {
+            // Multi-chapter download from before chapter marks existed:
+            // remember the downloaded page; chapter sync needs a
+            // re-download to learn the boundaries.
+            let existing = library.progressFor(albumId: record.albumId)
+            library.saveProgress(albumId: record.albumId,
+                                 chapterId: existing?.chapterId ?? "",
+                                 chapterName: existing?.chapterName ?? record.title,
+                                 page: existing?.page ?? 0, albumName: record.title,
+                                 chapterIndex: existing?.chapterIndex, pdfPage: page)
+        }
     }
 
     private var chromeOverlay: some View {

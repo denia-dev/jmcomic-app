@@ -1184,6 +1184,14 @@ final class LibraryStore: ObservableObject {
         var page: Int
         var updatedAt: Double
         var albumName: String? = nil
+        /// Chapter position in the chapter list, shared with the
+        /// downloaded-PDF reader so both sides resume at the same
+        /// chapter even when a download record has no chapter id.
+        var chapterIndex: Int? = nil
+        /// Absolute page in the downloaded PDF when the last reading
+        /// happened there; cleared by online reading, whose
+        /// chapter+page is then authoritative.
+        var pdfPage: Int? = nil
     }
 
     private let favURL: URL
@@ -1239,11 +1247,13 @@ final class LibraryStore: ObservableObject {
 
     func progressFor(albumId: String) -> ProgressEntry? { progress[albumId] }
 
-    func saveProgress(albumId: String, chapterId: String, chapterName: String, page: Int, albumName: String = "") {
+    func saveProgress(albumId: String, chapterId: String, chapterName: String, page: Int,
+                      albumName: String = "", chapterIndex: Int? = nil, pdfPage: Int? = nil) {
         let name = albumName.isEmpty ? progress[albumId]?.albumName : albumName
         progress[albumId] = ProgressEntry(chapterId: chapterId, chapterName: chapterName,
                                           page: page, updatedAt: Date().timeIntervalSince1970,
-                                          albumName: name)
+                                          albumName: name, chapterIndex: chapterIndex,
+                                          pdfPage: pdfPage)
         persistProgress()
     }
 
