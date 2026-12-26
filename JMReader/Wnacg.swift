@@ -409,6 +409,24 @@ final class WnacgClient {
             out.append(WnacgComic(aid: aid, title: title, cover: cover,
                                   pages: pages, date: date))
         }
+        if !out.isEmpty { return out }
+        // Ranking page uses a different mobile template: itemBox blocks
+        // with a.title, itemImg cover, 共N張 and a date.
+        for chunk in html.components(separatedBy: "class=\"itemBox\"").dropFirst() {
+            guard let aid = firstMatch(#"photos-index-aid-(\d+)\.html"#, in: chunk),
+                  !seen.contains(aid) else { continue }
+            let title = decodeEntities(
+                firstMatch(#"class="title"[^>]*>([^<]+)</a>"#, in: chunk) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if title.isEmpty { continue }
+            var cover = firstMatch(#"<img[^>]+src="([^"]+)""#, in: chunk) ?? ""
+            if cover.hasPrefix("//") { cover = "https:" + cover }
+            let pages = Int(firstMatch(#"共(\d+)\s*[張张]"#, in: chunk) ?? "") ?? 0
+            let date = firstMatch(#"(\d{4}-\d{2}-\d{2})"#, in: chunk) ?? ""
+            seen.insert(aid)
+            out.append(WnacgComic(aid: aid, title: title, cover: cover,
+                                  pages: pages, date: date))
+        }
         return out
     }
 
@@ -476,7 +494,8 @@ final class WnacgClient {
             var avatar = firstMatch(#"class="plAv" src="([^"]+)""#, in: chunk) ?? ""
             if avatar.hasPrefix("//") { avatar = "https:" + avatar }
             else if !avatar.isEmpty && !avatar.hasPrefix("http") {
-                avatar = "https://www.wnacg.com/" + avatar
+                avatar = "https://www.wnacg.com/"
+                    + avatar.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
             }
             let name = stripTags(firstMatch(#"class="plName">([\s\S]*?)</div>"#, in: chunk) ?? "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1018,6 +1037,7 @@ struct WnacgDetailView: View {
     @State private var commentsLoading = false
     @State private var commentsEnded = false
     @State private var commentsFailed = false
+    @State private var commentGeneration = 0
 
     var body: some View {
         ScrollView {
@@ -1192,14 +1212,17 @@ struct WnacgDetailView: View {
     }
 
     private func loadComments(reset: Bool) async {
-        if commentsLoading { return }
+        if commentsLoading && !reset { return }
+        if reset { commentGeneration += 1 }
+        let generation = commentGeneration
         commentsLoading = true
         commentsFailed = false
-        defer { commentsLoading = false }
+        defer { if generation == commentGeneration { commentsLoading = false } }
         let next = reset ? 1 : commentPage + 1
         do {
             let items = try await WnacgClient.shared.comments(
                 aid: comic.aid, sort: commentSort, page: next)
+            guard generation == commentGeneration else { return }
             if reset { comments = items } else {
                 let seen = Set(comments.map(\.cid))
                 comments += items.filter { !seen.contains($0.cid) }
@@ -1207,7 +1230,7 @@ struct WnacgDetailView: View {
             commentPage = next
             commentsEnded = items.count < 10
         } catch {
-            commentsFailed = true
+            if generation == commentGeneration { commentsFailed = true }
         }
     }
 
