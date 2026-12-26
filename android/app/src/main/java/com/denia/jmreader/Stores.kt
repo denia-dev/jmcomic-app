@@ -52,7 +52,6 @@ class LibraryStore(context: Context) {
     /** Raw favorite timestamps (millis) for the user backup export. */
     fun favDatesSnapshot(): Map<String, Long> = favDates()
 
-    fun entryFor(albumId: String): Entry? = entries.firstOrNull { it.albumId == albumId }
 
     /** Backup restore (iOS semantics): favorites union — an album present
      *  in both keeps the copy with the newer favorite date. */
@@ -483,6 +482,8 @@ object ReadHistory {
 
     /** Backup restore (iOS semantics): per album the newer entry wins;
      *  the merged list stays newest-first, capped like record(). */
+    fun entryFor(albumId: String): Entry? = entries.firstOrNull { it.albumId == albumId }
+
     fun restoreMerged(incoming: List<Entry>) {
         val byId = LinkedHashMap<String, Entry>()
         for (e in entries) byId[e.albumId] = e
