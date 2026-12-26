@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.content.SharedPreferences
+import android.util.Base64
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -19,6 +20,7 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -29,6 +31,8 @@ import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.ThumbDown
+import androidx.compose.material.icons.filled.ThumbUp
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material3.*
@@ -63,6 +67,8 @@ import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
+import java.nio.ByteBuffer
+import java.nio.charset.CodingErrorAction
 import java.util.concurrent.TimeUnit
 
 // MARK: - 紳士漫畫 (wnacg) second source
@@ -114,6 +120,26 @@ data class WnacgHistoryEntry(
 data class WnacgCategory(val cateId: Int?, val name: String) // null = latest (全部)
 
 data class WnacgTag(val name: String, val path: String) // /albums-index-tag-{encoded}.html
+
+data class WnacgReply(
+    val cid: String,
+    val name: String,
+    val replyTo: String,
+    val text: String,
+    val time: String,
+    val up: Int,
+)
+
+data class WnacgComment(
+    val cid: String,
+    val name: String,
+    val avatar: String,
+    val text: String,
+    val time: String,
+    val up: Int,
+    val down: Int,
+    val replies: List<WnacgReply> = emptyList(),
+)
 
 class WnacgDetailInfo {
     var categoryId: Int? = null
@@ -313,6 +339,14 @@ object WnacgClient {
     suspend fun detail(aid: String): WnacgDetailInfo =
         parseDetail(fetchPath("/photos-index-aid-$aid.html"))
 
+    /** Read-only comments, 10 per page. sort: "hot" or "new". */
+    suspend fun comments(aid: String, sort: String, page: Int): List<WnacgComment> =
+        parseComments(fetchPath(
+            "/?ctl=comment&act=frag&aid=$aid&sort=$sort&page=$page",
+            refererPath = "/photos-index-aid-$aid.html",
+            callTimeoutSec = 15,
+        ))
+
     /** Uploader works list; pagination is cursor-based on the site
      *  (/albums-user-uid-{uid}-cursor-{lastAid}.html). */
     suspend fun uploaderWorks(uid: String, cursor: String? = null): List<WnacgComic> {
@@ -320,16 +354,124 @@ object WnacgClient {
         return parseUserList(fetchPath("/albums-user-uid-$uid$suffix.html"))
     }
 
-    private fun extractPageUrls(html: String): List<String> {
-        // mReader.initData({"page_url":["http://img5.qy0.ru/...?verify=...", ...]})
-        val start = html.indexOf("\"page_url\"")
-        if (start < 0) return emptyList()
-        val tail = html.substring(start)
-        return Regex("""https?:\\?/\\?/[^"\\]+""").findAll(tail).map { m ->
-            var s = m.value.replace("\\/", "/")
-            if (s.startsWith("http://")) s = "https://" + s.substring(7)
-            s
-        }.toList()
+    /** mReader.initData({...}): page_url holds only the first pages in
+     *  plain text; the rest arrive as p_enc [hostIndex, base64] entries
+     *  keyed to the site host (domain-bound anti-mirror scheme). The key
+     *  domain is pinned to wnacg.com regardless of the mirror fetched
+     *  from. Old-format payloads carry only page_url and are taken as-is. */
+    fun parsePageUrls(html: String): List<String> {
+        val obj = extractInitData(html) ?: throw Exception("页图解析失败")
+        val plainArr = obj.optJSONArray("page_url")
+        val plain = if (plainArr == null) emptyList() else
+            (0 until plainArr.length()).map { i ->
+                plainArr.opt(i) as? String ?: throw Exception("页图解析失败")
+            }
+        val urls = plain.map { httpsify(it) }.toMutableList()
+        if (urls.any { it.isBlank() }) throw Exception("页图解析失败")
+        val enc = obj.optJSONArray("p_enc")
+        if (enc != null && enc.length() > 0) {
+            val hostsArr = obj.optJSONArray("h_map")
+            val hosts = if (hostsArr == null) emptyList() else
+                (0 until hostsArr.length()).map { i ->
+                    hostsArr.opt(i) as? String ?: throw Exception("页图解析失败")
+                }
+            val sig = obj.optString("h_sig")
+            val expected = fnv32("wnacg.com|wN5@cG8^tB3&zH6")
+                .toString(16).padStart(8, '0')
+            if (expected != sig.lowercase()) throw Exception("页图解析失败")
+            val k1 = fnv32("wnacg.com|rM9#kL2\$vP7!qX4")
+            for (j in 0 until enc.length()) {
+                val pair = enc.optJSONArray(j) ?: throw Exception("页图解析失败")
+                if (pair.length() < 2) throw Exception("页图解析失败")
+                val hIdx = (pair.opt(0) as? Number)?.toInt()
+                    ?: throw Exception("页图解析失败")
+                if (hIdx !in hosts.indices) throw Exception("页图解析失败")
+                val b64 = pair.opt(1) as? String ?: throw Exception("页图解析失败")
+                val path = decodePath(b64, k1, plain.size + j)
+                    ?: throw Exception("页图解析失败")
+                val url = httpsify(hosts[hIdx] + path)
+                if (url.isBlank()) throw Exception("页图解析失败")
+                urls.add(url)
+            }
+        }
+        val sizes = obj.optJSONArray("page_size")
+        if (sizes != null && sizes.length() > 0 && sizes.length() != urls.size) {
+            throw Exception("页图解析失败")
+        }
+        if (urls.isEmpty()) throw Exception("页图解析失败")
+        return urls
+    }
+
+    private fun httpsify(s: String): String {
+        val t = s.replace("\\/", "/")
+        return if (t.startsWith("http://")) "https://" + t.substring(7) else t
+    }
+
+    private fun fnv32(s: String): UInt {
+        var h = 2166136261u
+        for (c in s) h = (h xor c.code.toUInt()) * 16777619u
+        return h
+    }
+
+    private fun decodePath(b64: String, k1: UInt, idx: Int): String? {
+        var t = b64
+        while (t.length % 4 != 0) t += "="
+        val data = try {
+            Base64.decode(t, Base64.DEFAULT)
+        } catch (e: IllegalArgumentException) {
+            return null
+        }
+        var x = k1 xor (idx.toUInt() * 2654435761u)
+        if (x == 0u) x = 0x9E3779B9u
+        val out = ByteArray(data.size)
+        for (i in data.indices) {
+            x = x xor (x shl 13)
+            x = x xor (x shr 17)
+            x = x xor (x shl 5)
+            out[i] = (data[i].toInt() xor (x and 0xFFu).toInt()).toByte()
+        }
+        return try {
+            Charsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+                .decode(ByteBuffer.wrap(out)).toString()
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /** Balanced-brace extraction of the mReader.initData({...}) object. */
+    private fun extractInitData(html: String): JSONObject? {
+        val marker = html.indexOf("mReader.initData(")
+        if (marker < 0) return null
+        val rest = html.substring(marker + "mReader.initData(".length)
+        val open = rest.indexOf('{')
+        if (open < 0) return null
+        var depth = 0
+        var inString = false
+        var escaped = false
+        for (i in open until rest.length) {
+            val ch = rest[i]
+            if (inString) {
+                if (escaped) escaped = false
+                else if (ch == '\\') escaped = true
+                else if (ch == '"') inString = false
+            } else if (ch == '"') {
+                inString = true
+            } else if (ch == '{') {
+                depth++
+            } else if (ch == '}') {
+                depth--
+                if (depth == 0) {
+                    return try {
+                        JSONObject(rest.substring(open, i + 1))
+                    } catch (e: Exception) {
+                        null
+                    }
+                }
+            }
+        }
+        return null
     }
 
     suspend fun pageUrls(aid: String): List<String> {
@@ -338,11 +480,9 @@ object WnacgClient {
             refererPath = "/photos-slide-aid-$aid.html",
             callTimeoutSec = 10,
             attemptsPerMirror = 2,
-            validate = { extractPageUrls(it).isNotEmpty() },
+            validate = { runCatching { parsePageUrls(it) }.isSuccess },
         )
-        val urls = extractPageUrls(html)
-        if (urls.isEmpty()) throw Exception("页图解析失败")
-        return urls
+        return parsePageUrls(html)
     }
 
     /** Fetch raw page image bytes without decoding, so download pipelines can
@@ -432,6 +572,21 @@ object WnacgClient {
             if (title.isEmpty()) continue
             out.add(WnacgComic(aid, title, cover, pages, date))
         }
+        if (out.isNotEmpty()) return out
+        // Ranking page uses a different mobile template: itemBox blocks
+        // with a.title, itemImg cover, 共N張 and a date.
+        for (chunk in html.split("class=\"itemBox\"").drop(1)) {
+            val aid = firstMatch("""photos-index-aid-(\d+)\.html""", chunk) ?: continue
+            if (!seen.add(aid)) continue
+            val title = decodeEntities(
+                firstMatch("""class="title"[^>]*>([^<]+)</a>""", chunk) ?: "").trim()
+            if (title.isEmpty()) continue
+            var cover = firstMatch("""<img[^>]+src="([^"]+)"""", chunk) ?: ""
+            if (cover.startsWith("//")) cover = "https:$cover"
+            val pages = firstMatch("""共(\d+)\s*[張张]""", chunk)?.toIntOrNull() ?: 0
+            val date = firstMatch("""(\d{4}-\d{2}-\d{2})""", chunk) ?: ""
+            out.add(WnacgComic(aid, title, cover, pages, date))
+        }
         return out
     }
 
@@ -481,6 +636,58 @@ object WnacgClient {
                 WnacgComic(m.groupValues[1],
                     decodeEntities(m.groupValues[3]).trim(), cover, 0, "")
             }.filter { it.title.isNotEmpty() }.toList()
+
+    fun parseComments(html: String): List<WnacgComment> {
+        if (html.contains("plEmpty")) return emptyList()
+        val out = mutableListOf<WnacgComment>()
+        for (chunk in html.split("class=\"plItem\"").drop(1)) {
+            val cid = firstMatch("""data-id="(\d+)"""", chunk) ?: continue
+            var avatar = firstMatch("""class="plAv" src="([^"]+)"""", chunk) ?: ""
+            if (avatar.startsWith("//")) avatar = "https:$avatar"
+            else if (avatar.isNotEmpty() && !avatar.startsWith("http")) {
+                avatar = "https://www.wnacg.com/" + avatar.trim('/')
+            }
+            val name = stripTags(
+                firstMatch("""class="plName">([\s\S]*?)</div>""", chunk) ?: "").trim()
+            val text = stripTags(
+                firstMatch("""class="plText">([\s\S]*?)</div>""", chunk) ?: "").trim()
+            if (name.isEmpty() && text.isEmpty()) continue
+            val time = stripTags(
+                firstMatch("""class="plTime">([^<]+)</span>""", chunk) ?: "").trim()
+            val up = firstMatch("""class="plUp"[\s\S]*?<i>(\d+)</i>""", chunk)
+                ?.toIntOrNull() ?: 0
+            val down = firstMatch("""class="plDown"[\s\S]*?<i>(\d+)</i>""", chunk)
+                ?.toIntOrNull() ?: 0
+            // Hot replies only; plReFull repeats them, so stop before it.
+            val replies = mutableListOf<WnacgReply>()
+            val hot = chunk.split("plReHot").drop(1).firstOrNull()
+            if (hot != null) {
+                val scope = hot.split("plReFull").first()
+                for (r in scope.split("class=\"plRe\"").drop(1)) {
+                    val rid = firstMatch("""data-id="(\d+)"""", r) ?: continue
+                    val rName = stripTags(
+                        firstMatch("""class="plName">([\s\S]*?)</span>""", r) ?: "").trim()
+                    val replyTo = stripTags(
+                        firstMatch("""@([^<]+)</em>""", r) ?: "").trim()
+                    var rText = r
+                    val metaIdx = rText.indexOf("class=\"plMeta\"")
+                    if (metaIdx >= 0) rText = rText.substring(0, metaIdx)
+                    rText = stripTags(rText).trim()
+                    // Strip leading "name 回覆 @x：" prefix.
+                    val colonIdx = rText.indexOf('：')
+                    if (colonIdx >= 0) rText = rText.substring(colonIdx + 1).trim()
+                    if (rName.isEmpty() && rText.isEmpty()) continue
+                    val rTime = stripTags(
+                        firstMatch("""class="plTime">([^<]+)</span>""", r) ?: "").trim()
+                    val rUp = firstMatch("""class="plUp"[\s\S]*?<i>(\d+)</i>""", r)
+                        ?.toIntOrNull() ?: 0
+                    replies.add(WnacgReply(rid, rName, replyTo, rText, rTime, rUp))
+                }
+            }
+            out.add(WnacgComment(cid, name, avatar, text, time, up, down, replies))
+        }
+        return out
+    }
 
     fun parseUserList(html: String): List<WnacgComic> {
         // The app's iPhone UA gets the mobile template, whose user page
@@ -553,9 +760,18 @@ fun WnacgCover(url: String, modifier: Modifier = Modifier) {
 
 // MARK: home (search + favourites/history + categories + latest)
 
+/** Home tab state hoisted into a singleton so returning from a detail /
+ *  list page keeps the chosen category (and search text / shuffle page)
+ *  instead of resetting to 全部. */
+object WnacgHomeState {
+    var searchText by mutableStateOf("")
+    var selected by mutableIntStateOf(0)
+    var startPage by mutableIntStateOf(1)
+    var shuffleSeed by mutableIntStateOf(0)
+}
+
 @Composable
 fun WnacgHomeScreen(router: Router) {
-    var searchText by remember { mutableStateOf("") }
     // Verified cate ids (2026-12-13). The 6/9/13/17 and 7/10/14/18 groups
     // repeat these names under other sections; left out to avoid confusion.
     val categories = remember {
@@ -571,15 +787,13 @@ fun WnacgHomeScreen(router: Router) {
             WnacgCategory(37, "AI圖集"),
         )
     }
-    var selected by remember { mutableIntStateOf(0) }
-    var startPage by remember { mutableIntStateOf(1) }
-    var shuffleSeed by remember { mutableIntStateOf(0) }
-    val cate = categories[selected]
+    val cate = categories[WnacgHomeState.selected.coerceIn(categories.indices)]
 
     Column(Modifier.fillMaxSize()) {
         // Search capsule (same shape as the JM home header search).
         OutlinedTextField(
-            value = searchText, onValueChange = { searchText = it },
+            value = WnacgHomeState.searchText,
+            onValueChange = { WnacgHomeState.searchText = it },
             placeholder = { Text("搜索紳士漫畫") },
             singleLine = true,
             shape = RoundedCornerShape(50),
@@ -591,7 +805,7 @@ fun WnacgHomeScreen(router: Router) {
             ),
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
             keyboardActions = KeyboardActions(onSearch = {
-                val kw = searchText.trim()
+                val kw = WnacgHomeState.searchText.trim()
                 if (kw.isNotEmpty()) router.push(WnacgListDest(kw, "search", kw))
             }),
             leadingIcon = {
@@ -640,13 +854,15 @@ fun WnacgHomeScreen(router: Router) {
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             modifier = Modifier.weight(1f)) {
             items(categories.indices.toList()) { i ->
-                val sel = i == selected
+                val sel = i == WnacgHomeState.selected
                 Surface(
                     shape = RoundedCornerShape(50),
                     color = if (sel) Pink else MaterialTheme.colorScheme.surface,
                     border = if (sel) null else androidx.compose.foundation.BorderStroke(
                         1.dp, MaterialTheme.colorScheme.outlineVariant),
-                    modifier = Modifier.clickable { selected = i; startPage = 1 },
+                    modifier = Modifier.clickable {
+                        WnacgHomeState.selected = i; WnacgHomeState.startPage = 1
+                    },
                 ) {
                     Text(categories[i].name, fontSize = 13.sp,
                         fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
@@ -657,7 +873,8 @@ fun WnacgHomeScreen(router: Router) {
         }
         Surface(shape = RoundedCornerShape(50), color = Pink.copy(alpha = 0.12f),
             modifier = Modifier.padding(end = 12.dp).clickable {
-                startPage = (2..200).random(); shuffleSeed++
+                WnacgHomeState.startPage = (2..200).random()
+                WnacgHomeState.shuffleSeed++
             }) {
             Row(Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
                 verticalAlignment = Alignment.CenterVertically) {
@@ -677,8 +894,9 @@ fun WnacgHomeScreen(router: Router) {
                 }
             },
             router = router,
-            key = "wnacg-home-${cate.cateId ?: "all"}-$startPage-$shuffleSeed",
-            startPage = startPage,
+            key = "wnacg-home-${cate.cateId ?: "all"}-" +
+                "${WnacgHomeState.startPage}-${WnacgHomeState.shuffleSeed}",
+            startPage = WnacgHomeState.startPage,
         )
     }
 }
@@ -909,6 +1127,13 @@ fun WnacgDetailScreen(dest: WnacgDetailDest, router: Router) {
     val lastPage = remember(comic.aid, rev) { WnacgStore.lastPage(comic.aid) }
     var info by remember(comic.aid) { mutableStateOf<WnacgDetailInfo?>(null) }
     var idCopied by remember(comic.aid) { mutableStateOf(false) }
+    var comments by remember(comic.aid) { mutableStateOf<List<WnacgComment>>(emptyList()) }
+    var commentSort by remember(comic.aid) { mutableStateOf("hot") }
+    var commentPage by remember(comic.aid) { mutableIntStateOf(0) }
+    var commentsLoading by remember(comic.aid) { mutableStateOf(false) }
+    var commentsEnded by remember(comic.aid) { mutableStateOf(false) }
+    var commentsFailed by remember(comic.aid) { mutableStateOf(false) }
+    var commentGeneration by remember(comic.aid) { mutableIntStateOf(0) }
     val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
@@ -916,10 +1141,39 @@ fun WnacgDetailScreen(dest: WnacgDetailDest, router: Router) {
     var downloaded by remember(comic.aid, dlTask?.state) {
         mutableStateOf(DownloadManager.isDownloaded(context, "wnacg-${comic.aid}"))
     }
+    // Read-only comments (10/page); generation guard drops stale
+    // responses when the sort flips mid-flight.
+    suspend fun loadComments(reset: Boolean, sort: String = commentSort) {
+        if (commentsLoading && !reset) return
+        if (reset) commentGeneration++
+        val generation = commentGeneration
+        commentsLoading = true
+        commentsFailed = false
+        val next = if (reset) 1 else commentPage + 1
+        try {
+            val items = WnacgClient.comments(comic.aid, sort, next)
+            if (generation != commentGeneration) return
+            comments = if (reset) items else {
+                val seen = comments.mapTo(HashSet()) { it.cid }
+                comments + items.filter { it.cid !in seen }
+            }
+            commentPage = next
+            commentsEnded = items.size < 10
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (generation == commentGeneration) commentsFailed = true
+        } finally {
+            if (generation == commentGeneration) commentsLoading = false
+        }
+    }
     LaunchedEffect(comic.aid) {
         // Best effort: category/uploader/tags/intro fill in when the
         // detail HTML arrives; failure never blocks reading.
         if (info == null) info = runCatching { WnacgClient.detail(comic.aid) }.getOrNull()
+    }
+    LaunchedEffect(comic.aid) {
+        if (commentPage == 0) loadComments(reset = true)
     }
 
     Column(Modifier.fillMaxSize()) {
@@ -1113,9 +1367,188 @@ fun WnacgDetailScreen(dest: WnacgDetailDest, router: Router) {
                         WnacgRelatedGrid(d.similar, router)
                     }
                 }
+                Spacer(Modifier.height(12.dp))
+                WnacgCommentsSection(
+                    comments = comments,
+                    sort = commentSort,
+                    loading = commentsLoading,
+                    ended = commentsEnded,
+                    failed = commentsFailed,
+                    onSortChange = { sort ->
+                        if (sort != commentSort) {
+                            commentSort = sort
+                            scope.launch { loadComments(reset = true, sort = sort) }
+                        }
+                    },
+                    onRetry = { scope.launch { loadComments(reset = true) } },
+                    onLoadMore = { scope.launch { loadComments(reset = false) } },
+                )
             }
         }
     }
+    }
+}
+
+@Composable
+private fun WnacgCommentsSection(
+    comments: List<WnacgComment>,
+    sort: String,
+    loading: Boolean,
+    ended: Boolean,
+    failed: Boolean,
+    onSortChange: (String) -> Unit,
+    onRetry: () -> Unit,
+    onLoadMore: () -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            WnacgSectionHeader("评论")
+            Spacer(Modifier.weight(1f))
+            // 热门 / 最新 segmented control (iOS placement).
+            Surface(shape = RoundedCornerShape(9.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                modifier = Modifier.width(132.dp)) {
+                Row(Modifier.padding(2.dp)) {
+                    listOf("hot" to "热门", "new" to "最新").forEach { (value, label) ->
+                        val sel = sort == value
+                        Surface(shape = RoundedCornerShape(7.dp),
+                            color = if (sel) Pink else Color.Transparent,
+                            modifier = Modifier.weight(1f)
+                                .clickable { onSortChange(value) }) {
+                            Box(Modifier.fillMaxWidth().padding(vertical = 5.dp),
+                                contentAlignment = Alignment.Center) {
+                                Text(label, fontSize = 13.sp,
+                                    fontWeight = if (sel) FontWeight.SemiBold
+                                                 else FontWeight.Normal,
+                                    color = if (sel) Color.White
+                                            else MaterialTheme.colorScheme.onSurface)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        when {
+            loading && comments.isEmpty() -> Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                CircularProgressIndicator(color = Pink, modifier = Modifier.size(18.dp))
+                Text("加载评论中…", fontSize = 14.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            failed && comments.isEmpty() -> Text("评论加载失败，点此重试",
+                fontSize = 14.sp, color = Pink,
+                modifier = Modifier.clickable { onRetry() }.padding(vertical = 4.dp))
+            comments.isEmpty() -> Text("还没有评论", fontSize = 14.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+            else -> {
+                comments.forEach { WnacgCommentRow(it) }
+                if (!ended) {
+                    Surface(shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        border = androidx.compose.foundation.BorderStroke(
+                            1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier.fillMaxWidth()
+                            .clickable(enabled = !loading) { onLoadMore() }) {
+                        Box(Modifier.fillMaxWidth().padding(vertical = 10.dp),
+                            contentAlignment = Alignment.Center) {
+                            if (loading) {
+                                CircularProgressIndicator(color = Pink,
+                                    modifier = Modifier.size(18.dp))
+                            } else {
+                                Text("加载更多评论", fontSize = 14.sp,
+                                    fontWeight = FontWeight.Medium, color = Pink)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun WnacgCommentRow(comment: WnacgComment) {
+    Row(horizontalArrangement = Arrangement.spacedBy(10.dp),
+        modifier = Modifier.padding(vertical = 4.dp)) {
+        Box(Modifier.size(36.dp).clip(CircleShape)
+            .background(MaterialTheme.colorScheme.surfaceVariant)) {
+            if (comment.avatar.isNotEmpty()) {
+                AsyncImage(model = wnacgImageRequest(comment.avatar),
+                    contentDescription = null, contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize())
+            }
+        }
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Text(comment.name, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                if (comment.time.isNotEmpty()) {
+                    Text(comment.time, fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+            if (comment.text.isNotEmpty()) {
+                Text(comment.text, fontSize = 14.sp)
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(14.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Default.ThumbUp, contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(14.dp))
+                    Text("${comment.up}", fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Default.ThumbDown, contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(14.dp))
+                    Text("${comment.down}", fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+            if (comment.replies.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(MaterialTheme.colorScheme.surfaceVariant
+                            .copy(alpha = 0.5f))
+                        .padding(10.dp)) {
+                    comment.replies.forEach { reply ->
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(if (reply.replyTo.isEmpty()) reply.name
+                                 else "${reply.name} 回复 @${reply.replyTo}",
+                                fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            if (reply.text.isNotEmpty()) {
+                                Text(reply.text, fontSize = 12.sp)
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.CenterVertically) {
+                                if (reply.time.isNotEmpty()) {
+                                    Text(reply.time, fontSize = 11.sp,
+                                        color = MaterialTheme.colorScheme
+                                            .onSurfaceVariant)
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                    verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(Icons.Default.ThumbUp,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme
+                                            .onSurfaceVariant,
+                                        modifier = Modifier.size(12.dp))
+                                    Text("${reply.up}", fontSize = 11.sp,
+                                        color = MaterialTheme.colorScheme
+                                            .onSurfaceVariant)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

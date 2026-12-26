@@ -771,7 +771,11 @@ object JmApi {
     /** 首位节点 1.5s 对冲：健康时 0 多余请求，慢时拉起 2 个备份并发；
      *  其余节点每波 3 个竞速。失败节点（网络/5xx）短时熔断沉底。 */
     suspend fun fetchPhoto(chapterId: String, file: String): ByteArray =
-        fetchImagePath("media/photos/$chapterId/$file")
+        // 单页总时限 18s（同 iOS ImagePipe.fetchWithRace）：竞速一波波换节点
+        // 也不能无限拖，超时抛错让阅读器走重试，而不是一直转圈。
+        withTimeoutOrNull(18_000L) {
+            fetchImagePath("media/photos/$chapterId/$file")
+        } ?: throw ApiException("图片加载超时，请重试")
 
     /** 封面同样走图片节点对冲竞速与熔断，避免单个失效 imgHost 卡死封面加载。 */
     suspend fun fetchCover(id: String): ByteArray =
