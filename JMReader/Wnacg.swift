@@ -250,8 +250,6 @@ final class WnacgClient {
     /// Build a comic from a detail page (for ID search). Returns nil when
     /// the page is not that album (missing ID lands on a generic page).
     static func parseDetailComic(_ html: String, aid: String) -> WnacgComic? {
-        guard html.contains("wnacg\(aid)")
-                || html.contains("photos-index-aid-\(aid).html") else { return nil }
         var title = decodeEntities(
             firstMatch(#"<meta property="og:title" content="([^"]+)""#, in: html)
             ?? firstMatch(#"<title>([^<]+)</title>"#, in: html) ?? "")
@@ -260,10 +258,15 @@ final class WnacgClient {
             of: #"\s*[-|]\s*紳士漫畫.*$"#, with: "",
             options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        if title.isEmpty || title == "紳士漫畫" { return nil }
+        // Mobile template has no "wnacg{aid}" text, self link or og:
+        // tags; a missing ID lands on the site-title page with no
+        // cover, so validate on title + cover instead.
+        if title.isEmpty || title.hasPrefix("紳士漫畫") { return nil }
         var cover = firstMatch(#"<meta property="og:image" content="([^"]+)""#, in: html)
             ?? firstMatch(#"<img[^>]+src="([^"]*/data/t/[^"]+)""#, in: html) ?? ""
-        if cover.hasPrefix("//") { cover = "https:" + cover }
+        while cover.hasPrefix("/") { cover = String(cover.dropFirst()) }
+        if !cover.isEmpty && !cover.hasPrefix("http") { cover = "https://" + cover }
+        if cover.isEmpty { return nil }
         let date = firstMatch(#"上傳於\s*(\d{4}-\d{2}-\d{2})"#, in: html) ?? ""
         return WnacgComic(aid: aid, title: title, cover: cover,
                           pages: parseDetail(html).pages, date: date)

@@ -392,16 +392,19 @@ object WnacgClient {
     /** Build a comic from a detail page (for ID search). Null when the
      *  page is not that album (missing ID lands on a generic page). */
     fun parseDetailComic(html: String, aid: String): WnacgComic? {
-        if (!html.contains("wnacg$aid")
-            && !html.contains("photos-index-aid-$aid.html")) return null
         var title = decodeEntities(
             firstMatch("<meta property=\"og:title\" content=\"([^\"]+)\"", html)
                 ?: firstMatch("<title>([^<]+)</title>", html) ?: "").trim()
         title = title.replace(Regex("\\s*[-|]\\s*紳士漫畫.*$"), "").trim()
-        if (title.isEmpty() || title == "紳士漫畫") return null
+        // Mobile template has no "wnacg{aid}" text, self link or og:
+        // tags; a missing ID lands on the site-title page with no
+        // cover, so validate on title + cover instead.
+        if (title.isEmpty() || title.startsWith("紳士漫畫")) return null
         var cover = firstMatch("<meta property=\"og:image\" content=\"([^\"]+)\"", html)
             ?: firstMatch("<img[^>]+src=\"([^\"]*/data/t/[^\"]+)\"", html) ?: ""
-        if (cover.startsWith("//")) cover = "https:$cover"
+        cover = cover.trimStart('/')
+        if (cover.isNotEmpty() && !cover.startsWith("http")) cover = "https://$cover"
+        if (cover.isEmpty()) return null
         val date = firstMatch("上傳於\\s*(\\d{4}-\\d{2}-\\d{2})", html) ?: ""
         return WnacgComic(aid, title, cover, parseDetail(html).pages, date)
     }
