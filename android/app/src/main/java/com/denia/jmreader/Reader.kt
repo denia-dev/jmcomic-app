@@ -272,6 +272,7 @@ fun ReaderScreen(dest: ReaderDest, router: Router) {
     var error by remember(chapterId) { mutableStateOf<String?>(null) }
     var retryChapterTick by remember(chapterId) { mutableIntStateOf(0) }
     var loadElapsedSec by remember(chapterId, retryChapterTick) { mutableIntStateOf(0) }
+    var loadStage by remember(chapterId, retryChapterTick) { mutableStateOf("准备中") }
     var nextPreview by remember(chapterId) { mutableStateOf<Bitmap?>(null) }
     var nextInfo by remember(chapterId) { mutableStateOf<Pair<String, String>?>(null) }
     val preloadScope = remember { CoroutineScope(SupervisorJob() + Dispatchers.IO) }
@@ -389,29 +390,48 @@ fun ReaderScreen(dest: ReaderDest, router: Router) {
 
     LaunchedEffect(chapterId, retryChapterTick) {
         loadElapsedSec = 0
+        loadStage = JmApi.stageText
         while (chapter == null && error == null) {
             delay(1_000L)
             loadElapsedSec++
+            loadStage = JmApi.stageText
+        }
+    }
+    // UI watchdog: whatever the network layer does, the loading screen
+    // must not spin past 20s. A late underlying result must not clear
+    // this error; only the user's retry (tick change) restarts loading.
+    LaunchedEffect(chapterId, retryChapterTick) {
+        if (chapter != null) return@LaunchedEffect
+        delay(20_000L)
+        if (chapter == null && error == null) {
+            error = "章节加载超时（20秒）· 阶段：${JmApi.stageText}"
         }
     }
     LaunchedEffect(chapterId, retryChapterTick) {
         if (retryChapterTick > 0) error = null
         runCatching { listState.scrollToItem(0) }
-        var ch = chapter
+        var ch = chapter ?: ReaderDataCache.get(chapterId)
         if (ch == null) {
             try {
                 ch = JmApi.chapter(chapterId)
                 ReaderDataCache.put(chapterId, ch)
+                // Watchdog may have fired while this was in flight; its
+                // error stands until the user retries.
+                if (error != null) return@LaunchedEffect
                 chapter = ch
             } catch (e: CancellationException) { throw e }
             catch (e: Throwable) {
                 // Never leave error null here: the screen would spin
                 // forever with no retry entry. Show the concrete cause
                 // so a screenshot alone identifies the failure.
-                val msg = e.message?.takeIf { it.isNotBlank() } ?: "章节加载失败，请重试"
-                error = "章节加载失败：$msg（${e.javaClass.simpleName}）"
+                if (error == null) {
+                    val msg = e.message?.takeIf { it.isNotBlank() } ?: "章节加载失败，请重试"
+                    error = "章节加载失败：$msg（${e.javaClass.simpleName}）"
+                }
                 return@LaunchedEffect
             }
+        } else if (error == null) {
+            chapter = ch
         }
         // Scroll-mode resume: land on the recorded page once the chapter
         // (and thus its page count) is known.
@@ -471,7 +491,7 @@ fun ReaderScreen(dest: ReaderDest, router: Router) {
                         CircularProgressIndicator(color = Pink)
                         Spacer(Modifier.height(16.dp))
                         Text(
-                            "正在获取章节… 已等待 $loadElapsedSec 秒",
+                            "正在获取章节… 已等待 $loadElapsedSec 秒 · 阶段：$loadStage",
                             color = Color.Gray, fontSize = 13.sp
                         )
                     }

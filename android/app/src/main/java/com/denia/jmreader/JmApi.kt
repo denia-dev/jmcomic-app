@@ -86,6 +86,13 @@ object JmApi {
      *  cancelled but never awaited by the racing function. */
     private val raceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    /** Last network stage, shown on the chapter loading screen so a
+     *  screenshot alone says where a load is stuck. */
+    @Volatile var stageText: String = "准备中"
+        private set
+
+    private fun setStage(s: String) { stageText = s }
+
     private fun hostLabel(host: String): String =
         host.removePrefix("www.").split(".").takeLast(2).joinToString(".")
 
@@ -165,6 +172,7 @@ object JmApi {
      *  jm3_version 非空；全挂保留默认版本，绝不阻塞实际请求。 */
     suspend fun bootstrap() {
         if (versionBootstrapped) return
+        setStage("探线路")
         val hosts = Lines.orderedApiHosts()
         if (hosts.isEmpty()) { versionBootstrapped = true; return }
         val found = run {
@@ -302,6 +310,7 @@ object JmApi {
         params: Map<String, String>, validator: ((Any) -> Boolean)? = null,
     ): Any {
         if (hosts.isEmpty()) throw ApiException("没有可用 API 线路")
+        setStage("请求 $path · ${hosts.size} 条线路")
         if (hosts.size == 1) {
             val res = executeOnce("GET", path, params, null, host = hosts[0])
             if (validator != null && !validator(res)) throw ApiException("线路返回空内容")
@@ -319,10 +328,12 @@ object JmApi {
                     if (validator != null && !validator(res))
                         throw ApiException("线路返回空内容")
                     results[host] = "成功"
+                    setStage("请求 $path · ${hostLabel(host)} 已返回")
                     if (winner.complete(host to res)) recordApiWinner(host)
                 } catch (e: CancellationException) { throw e }
                 catch (e: Throwable) {
                     results[host] = resultLabel(e)
+                    setStage("请求 $path · ${hostLabel(host)} ${resultLabel(e)}")
                     if (e is ApiException && e.isBusinessError)
                         businessErr.compareAndSet(null, e)
                     else lastErr.set(e)
@@ -379,6 +390,7 @@ object JmApi {
         host: String = apiHost,
         httpClient: OkHttpClient = client,
     ): Any {
+        setStage("请求 $path · ${hostLabel(host)}")
         val (token, tokenParam) = tokenPair()
         val allParams = mapOf("lang" to "TW") + params
         val url = StringBuilder("https://$host/$path")
