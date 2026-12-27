@@ -149,15 +149,23 @@ object JmApi {
             val remaining = AtomicInteger(hosts.size)
             val jobs = hosts.map { host ->
                 launch(Dispatchers.IO) {
-                    val v = try { fetchVersion(host) }
-                        catch (e: CancellationException) { throw e }
-                        catch (_: Throwable) { null }
-                    if (v != null) winner.complete(v)
-                    else if (remaining.decrementAndGet() == 0) winner.complete(null)
+                    try {
+                        val v = try { fetchVersion(host) }
+                            catch (e: CancellationException) { throw e }
+                            catch (_: Throwable) { null }
+                        if (v != null) winner.complete(v)
+                    } finally {
+                        if (remaining.decrementAndGet() == 0) winner.complete(null)
+                    }
                 }
             }
-            val res = winner.await()
-            jobs.forEach { it.cancel() }
+            // Hard cap: a black-holed DNS lookup never fires the OkHttp
+            // callback, so winner.await() alone could wait forever.
+            val res = try {
+                withTimeoutOrNull(15_000L) { winner.await() }
+            } finally {
+                jobs.forEach { it.cancel() }
+            }
             res
         }
         if (!found.isNullOrBlank()) version = found
@@ -293,12 +301,19 @@ object JmApi {
                         if (e is ApiException && e.isBusinessError)
                             businessErr.compareAndSet(null, e)
                         else lastErr.set(e)
+                    } finally {
                         if (remaining.decrementAndGet() == 0) winner.complete(null)
                     }
                 }
             }
-            val won = winner.await()
-            jobs.forEach { it.cancel() }
+            // Hard cap: DNS black-holes never fire OkHttp callbacks, so
+            // awaiting the winner alone can spin forever (chapter load).
+            val won = try {
+                withTimeoutOrNull(15_000L) { winner.await() }
+                    ?: throw ApiException("请求超时（15秒），请检查网络或切换线路")
+            } finally {
+                jobs.forEach { it.cancel() }
+            }
             if (won != null) return@coroutineScope won.second
             businessErr.get()?.let { throw it }
             val err = lastErr.get()
@@ -358,7 +373,8 @@ object JmApi {
             form?.forEach { (k, v) -> fb.add(k, v) }
             builder.post(fb.build())
         }
-        return httpClient.executeCancellable(builder.build()) { resp ->
+        return withTimeoutOrNull(15_000L) {
+            httpClient.executeCancellable(builder.build()) { resp ->
             val httpCode = resp.code
             val body = resp.body?.string() ?: throw ApiException("空响应", httpCode)
             val env = try {
@@ -392,7 +408,8 @@ object JmApi {
                 }
                 else -> throw ApiException("响应数据格式异常")
             }
-        }
+            }
+        } ?: throw ApiException("请求超时（15秒），请检查网络或切换线路")
     }
 
     // ---------- endpoints ----------

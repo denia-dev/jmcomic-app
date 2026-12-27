@@ -129,13 +129,21 @@ object ReaderCache {
 
     /** 合并同页并发请求（可见页与预加载不会重复拉图），反混淆在后台线程执行。
      *  解码失败说明胜出节点给了坏图：熔断该节点并排除它换线重试一次。 */
-    suspend fun getOrLoad(chapterId: String, file: String): Bitmap {
+    /** Preloads must never queue ahead of visible pages: they only
+     *  fetch when a permit is immediately free, otherwise they skip. */
+    private suspend fun <T> fetchPermit(preload: Boolean, block: suspend () -> T): T {
+        if (!preload) return fetchSem.withPermit { block() }
+        if (!fetchSem.tryAcquire()) throw IllegalStateException("预加载让位")
+        try { return block() } finally { fetchSem.release() }
+    }
+
+    suspend fun getOrLoad(chapterId: String, file: String, preload: Boolean = false): Bitmap {
         get(chapterId, file)?.let { return it }
         val key = "$chapterId/$file"
         val deferred = inFlight.computeIfAbsent(key) {
             loadScope.async {
                 try {
-                    val (host, bytes) = fetchSem.withPermit {
+                    val (host, bytes) = fetchPermit(preload) {
                         JmApi.fetchPhotoWithHost(chapterId, file)
                     }
                     val decoded = try {
@@ -143,7 +151,7 @@ object ReaderCache {
                     } catch (e: IllegalStateException) {
                         if (e.message != "图片解码失败") throw e
                         Lines.markImgHostFailed(host)
-                        val retryBytes = fetchSem.withPermit {
+                        val retryBytes = fetchPermit(preload) {
                             JmApi.fetchPhotoWithHost(chapterId, file, excludeHost = host).second
                         }
                         decodeProtected(retryBytes, chapterId, file)
@@ -155,7 +163,13 @@ object ReaderCache {
                 }
             }
         }
-        return deferred.await()
+        return try {
+            deferred.await()
+        } catch (e: IllegalStateException) {
+            // Joined a preload that yielded its permit: retry as visible.
+            if (!preload && e.message == "预加载让位") getOrLoad(chapterId, file)
+            else throw e
+        }
     }
 }
 
@@ -257,6 +271,7 @@ fun ReaderScreen(dest: ReaderDest, router: Router) {
     var chapter by remember(chapterId) { mutableStateOf<JSONObject?>(ReaderDataCache.get(chapterId)) }
     var error by remember(chapterId) { mutableStateOf<String?>(null) }
     var retryChapterTick by remember(chapterId) { mutableIntStateOf(0) }
+    var loadElapsedSec by remember(chapterId, retryChapterTick) { mutableIntStateOf(0) }
     var nextPreview by remember(chapterId) { mutableStateOf<Bitmap?>(null) }
     var nextInfo by remember(chapterId) { mutableStateOf<Pair<String, String>?>(null) }
     val preloadScope = remember { CoroutineScope(SupervisorJob() + Dispatchers.IO) }
@@ -373,6 +388,13 @@ fun ReaderScreen(dest: ReaderDest, router: Router) {
     }
 
     LaunchedEffect(chapterId, retryChapterTick) {
+        loadElapsedSec = 0
+        while (chapter == null && error == null) {
+            delay(1_000L)
+            loadElapsedSec++
+        }
+    }
+    LaunchedEffect(chapterId, retryChapterTick) {
         if (retryChapterTick > 0) error = null
         runCatching { listState.scrollToItem(0) }
         var ch = chapter
@@ -382,10 +404,12 @@ fun ReaderScreen(dest: ReaderDest, router: Router) {
                 ReaderDataCache.put(chapterId, ch)
                 chapter = ch
             } catch (e: CancellationException) { throw e }
-            catch (e: Exception) {
+            catch (e: Throwable) {
                 // Never leave error null here: the screen would spin
-                // forever with no retry entry.
-                error = e.message?.takeIf { it.isNotBlank() } ?: "章节加载失败，请重试"
+                // forever with no retry entry. Show the concrete cause
+                // so a screenshot alone identifies the failure.
+                val msg = e.message?.takeIf { it.isNotBlank() } ?: "章节加载失败，请重试"
+                error = "章节加载失败：$msg（${e.javaClass.simpleName}）"
                 return@LaunchedEffect
             }
         }
@@ -420,7 +444,7 @@ fun ReaderScreen(dest: ReaderDest, router: Router) {
                     val nfiles = JmApi.chapterImages(nch)
                     for ((n, f) in nfiles.take(6).withIndex()) {
                         if (ReaderCache.get(next.first, f) == null) {
-                            ReaderCache.getOrLoad(next.first, f)
+                            ReaderCache.getOrLoad(next.first, f, preload = true)
                         }
                         if (n == 0) nextPreview = ReaderCache.get(next.first, f)
                     }
@@ -441,7 +465,17 @@ fun ReaderScreen(dest: ReaderDest, router: Router) {
         if (ch == null) {
             Column(Modifier.fillMaxSize()) {
                 TopBar(title = cur.albumTitle) { router.pop() }
-                if (error != null) ErrorText(error!!) { retryChapterTick++ } else LoadingBox()
+                if (error != null) ErrorText(error!!) { retryChapterTick++ }
+                else Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        CircularProgressIndicator(color = Pink)
+                        Spacer(Modifier.height(16.dp))
+                        Text(
+                            "正在获取章节… 已等待 $loadElapsedSec 秒",
+                            color = Color.Gray, fontSize = 13.sp
+                        )
+                    }
+                }
             }
         } else {
             val files = JmApi.chapterImages(ch)
@@ -470,7 +504,7 @@ fun ReaderScreen(dest: ReaderDest, router: Router) {
                         val f = files[i]
                         if (ReaderCache.get(chapterId, f) != null) continue
                         try {
-                            ReaderCache.getOrLoad(chapterId, f)
+                            ReaderCache.getOrLoad(chapterId, f, preload = true)
                         } catch (e: CancellationException) {
                             throw e
                         } catch (_: Exception) {}
