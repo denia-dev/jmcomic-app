@@ -407,9 +407,19 @@ fun ReaderScreen(dest: ReaderDest, router: Router) {
             error = "章节加载超时（20秒）· 阶段：${JmApi.stageText}"
         }
     }
+    // Scroll positioning only after the chapter (and its LazyColumn)
+    // exists: scrollToItem before first layout suspends forever and
+    // would block the chapter request below from ever running.
+    LaunchedEffect(chapterId, chapter != null) {
+        val ch = chapter ?: return@LaunchedEffect
+        if (mode != "scroll") return@LaunchedEffect
+        val count = JmApi.chapterImages(ch).size
+        if (count == 0) return@LaunchedEffect
+        val resumeIdx = (cur.startPage - 1).coerceIn(0, count - 1)
+        runCatching { listState.scrollToItem(resumeIdx) }
+    }
     LaunchedEffect(chapterId, retryChapterTick) {
-        if (retryChapterTick > 0) error = null
-        runCatching { listState.scrollToItem(0) }
+        error = null
         var ch = chapter ?: ReaderDataCache.get(chapterId)
         if (ch == null) {
             try {
@@ -432,15 +442,6 @@ fun ReaderScreen(dest: ReaderDest, router: Router) {
             }
         } else if (error == null) {
             chapter = ch
-        }
-        // Scroll-mode resume: land on the recorded page once the chapter
-        // (and thus its page count) is known.
-        val resumeIdx = cur.startPage - 1
-        if (resumeIdx > 0) {
-            val count = JmApi.chapterImages(ch).size
-            if (count > 0) runCatching {
-                listState.scrollToItem(resumeIdx.coerceIn(0, count - 1))
-            }
         }
         ReadingStats.recordChapter(
             albumId = cur.albumId.ifEmpty { chapterId },
@@ -485,7 +486,7 @@ fun ReaderScreen(dest: ReaderDest, router: Router) {
         if (ch == null) {
             Column(Modifier.fillMaxSize()) {
                 TopBar(title = cur.albumTitle) { router.pop() }
-                if (error != null) ErrorText(error!!) { retryChapterTick++ }
+                if (error != null) ErrorText(error!!) { error = null; retryChapterTick++ }
                 else Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         CircularProgressIndicator(color = Pink)
