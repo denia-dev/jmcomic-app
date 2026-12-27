@@ -117,7 +117,6 @@ fun BookshelfScreen(router: Router) {
     var segment by remember { mutableIntStateOf(0) }       // 0 全部 / 1 下载 / 2 导入
     var typeFilter by remember { mutableIntStateOf(0) }    // 0 全部 / 1 漫画 / 2 小说
     var categoryFilter by remember { mutableStateOf<String?>(null) }
-    var viewingPdf by remember { mutableStateOf<File?>(null) }
     var importing by remember { mutableStateOf(false) }
     var note by remember { mutableStateOf<String?>(null) }
     var deleteDl by remember { mutableStateOf<File?>(null) }
@@ -132,11 +131,6 @@ fun BookshelfScreen(router: Router) {
         is ShelfItem.Local -> "local:" + item.book.id
     }
     fun toggleKey(k: String) { selection = if (k in selection) selection - k else selection + k }
-
-    if (viewingPdf != null) {
-        PdfViewerScreen(viewingPdf!!) { viewingPdf = null }
-        return
-    }
 
     var dlFiles by remember { mutableStateOf(DownloadManager.files(context)) }
     LaunchedEffect(DownloadManager.tasks.map { it.state }, segment) {
@@ -321,7 +315,7 @@ fun BookshelfScreen(router: Router) {
                 }) { item ->
                     when (item) {
                         is ShelfItem.Dl -> DownloadCell(item.file, context,
-                            onOpen = { if (item.file.extension == "pdf") viewingPdf = item.file },
+                            onOpen = { if (item.file.extension == "pdf") router.push(PdfDest(item.file.absolutePath)) },
                             onLongPress = { deleteDl = item.file },
                             selecting = selecting,
                             selected = selection.contains(itemKey(item)),
@@ -329,7 +323,7 @@ fun BookshelfScreen(router: Router) {
                         is ShelfItem.Local -> LocalCell(item.book,
                             onOpen = {
                                 when (item.book.kind) {
-                                    LocalKind.PDF -> viewingPdf = File(LocalBooks.dirOf(item.book), item.book.sourceName)
+                                    LocalKind.PDF -> router.push(PdfDest(File(LocalBooks.dirOf(item.book), item.book.sourceName).absolutePath))
                                     LocalKind.COMIC -> router.push(LocalComicDest(item.book.id))
                                     LocalKind.NOVEL -> router.push(LocalNovelDest(item.book.id))
                                 }

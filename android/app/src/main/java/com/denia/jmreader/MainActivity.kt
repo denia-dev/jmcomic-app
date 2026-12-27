@@ -158,6 +158,7 @@ fun JmApp(externalPdf: android.net.Uri? = null, onExternalPdfDone: () -> Unit = 
                         is AuthorDest -> AuthorScreen(top, router)
                         is TagDest -> TagScreen(top, router)
                         is CategoryDest -> CategoryPage(top, router)
+                        is PdfDest -> PdfViewerScreen(java.io.File(top.path)) { router.pop() }
                         is LocalComicDest -> LocalReaderHost(top, router)
                         is LocalNovelDest -> LocalReaderHost(top, router)
                         DownloadsDest -> DownloadsScreen(router)

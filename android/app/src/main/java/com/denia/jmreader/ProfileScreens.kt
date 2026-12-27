@@ -971,12 +971,7 @@ fun AuthorScreen(dest: AuthorDest, router: Router) {
 @Composable
 fun DownloadsScreen(router: Router) {
     val context = LocalContext.current
-    var viewing by remember { mutableStateOf<File?>(null) }
     var deleteFile by remember { mutableStateOf<File?>(null) }
-    if (viewing != null) {
-        PdfViewerScreen(viewing!!) { viewing = null }
-        return
-    }
     var files by remember { mutableStateOf(DownloadManager.files(context)) }
     LaunchedEffect(DownloadManager.tasks.map { it.state }) { files = DownloadManager.files(context) }
     Column(Modifier.fillMaxSize()) {
@@ -998,7 +993,7 @@ fun DownloadsScreen(router: Router) {
                     Row(Modifier.padding(vertical = 8.dp)
                         .clickable(enabled = t.state == DownloadManager.State.DONE) {
                             // Finished task opens its file right away.
-                            DownloadManager.fileFor(context, t.albumId)?.let { viewing = it }
+                            DownloadManager.fileFor(context, t.albumId)?.let { router.push(PdfDest(it.absolutePath)) }
                         },
                         verticalAlignment = Alignment.CenterVertically) {
                         Box {
@@ -1044,7 +1039,7 @@ fun DownloadsScreen(router: Router) {
                 val isWnacg = DownloadManager.sourceOf(context, f) == "wnacg"
                 Row(
                     Modifier.fillMaxWidth()
-                        .clickable(enabled = f.extension == "pdf") { viewing = f }
+                        .clickable(enabled = f.extension == "pdf") { router.push(PdfDest(f.absolutePath)) }
                         .padding(vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {

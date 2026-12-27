@@ -121,6 +121,7 @@ data class ReaderDest(val chapterId: String, val albumTitle: String, val albumId
 data class AuthorDest(val name: String) : Dest
 data class TagDest(val name: String) : Dest
 data class CategoryDest(val slug: String, val name: String) : Dest
+data class PdfDest(val path: String) : Dest
 data class LocalComicDest(val bookId: String) : Dest
 data class LocalNovelDest(val bookId: String) : Dest
 object DownloadsDest : Dest
