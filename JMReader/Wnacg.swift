@@ -1084,6 +1084,7 @@ struct WnacgDetailView: View {
     @State private var favourited = false
     @State private var lastPage: Int?
     @State private var showReader = false
+    @State private var showDownloaded = false
     @State private var info: WnacgDetailInfo?
     @State private var categoryRoute: WnacgCategory?
     @State private var tagRoute: WnacgTag?
@@ -1156,6 +1157,13 @@ struct WnacgDetailView: View {
         .swipeAnywhereBack { dismiss() }
         .fullScreenCover(isPresented: $showReader) {
             WnacgReaderView(comic: comic, startPage: lastPage ?? 1)
+        }
+        .fullScreenCover(isPresented: $showDownloaded) {
+            if let rec = downloads.store.record(
+                for: DownloadManager.wnacgKey(aid: comic.aid)) {
+                LocalPdfView(url: rec.fileURL, title: rec.title,
+                             chapters: rec.chapterMarks ?? [], record: rec)
+            }
         }
         .onAppear {
             favourited = WnacgStore.isFavourite(comic.aid)
@@ -1297,8 +1305,13 @@ struct WnacgDetailView: View {
     private var downloadButton: some View {
         let key = DownloadManager.wnacgKey(aid: comic.aid)
         if downloads.store.record(for: key) != nil {
-            Label("已下载，可在「文件」App 里打开", systemImage: "checkmark.circle.fill")
-                .font(.subheadline).foregroundColor(.green)
+            Button { showDownloaded = true } label: {
+                Label("阅读已下载", systemImage: "checkmark.circle.fill")
+                    .font(.headline).foregroundColor(.green)
+                    .frame(maxWidth: .infinity).padding(.vertical, 12)
+                    .background(Color(.secondarySystemBackground)).cornerRadius(12)
+            }
+            .buttonStyle(.plain)
         } else if let job = downloads.job(for: key) {
             DownloadProgressStrip(job: job)
         } else {
@@ -1520,6 +1533,9 @@ struct WnacgReaderView: View {
     @State private var sliderEditing = false
     @State private var sliderEditEndedAt = Date.distantPast
     @State private var didJump = false
+    /// 1-based page being restored; top pages appearing before the
+    /// jump lands must not overwrite the saved page with page 1.
+    @State private var restoreTargetPage: Int?
     // Shared with the JM reader so mode/brightness carry across sources.
     @AppStorage("reader.mode") private var readerMode = "scroll"
     @AppStorage("reader.rtl") private var readerRTL = false
@@ -1573,6 +1589,10 @@ struct WnacgReaderView: View {
             }
             .onChange(of: jumpTarget) { target in
                 guard let target, urls.indices.contains(target) else { return }
+                if target + 1 != restoreTargetPage {
+                    restoreTargetPage = nil
+                    currentPage = target + 1
+                }
                 if paged {
                     displayIndex = displayIndex(forLogical: target)
                 } else {
@@ -1590,7 +1610,14 @@ struct WnacgReaderView: View {
                     WnacgReaderPage(url: url)
                         .id(index)
                         .onAppear {
-                            guard currentPage != index + 1 else { return }
+                            if let target = restoreTargetPage {
+                                guard index + 1 == target else { return }
+                                restoreTargetPage = nil
+                            }
+                            guard currentPage != index + 1 else {
+                                WnacgStore.record(comic: comic, page: index + 1)
+                                return
+                            }
                             currentPage = index + 1
                             sliderValue = Double(index)
                             WnacgStore.record(comic: comic, page: index + 1)
@@ -1635,6 +1662,7 @@ struct WnacgReaderView: View {
         .onChange(of: displayIndex) { newValue in
             let logical = logicalPage(forDisplay: newValue)
             if currentPage != logical + 1 {
+                restoreTargetPage = nil
                 currentPage = logical + 1
                 sliderValue = Double(logical)
                 WnacgStore.record(comic: comic, page: logical + 1)
@@ -1743,7 +1771,17 @@ struct WnacgReaderView: View {
             currentPage = min(max(1, startPage), max(1, urls.count))
             sliderValue = Double(currentPage - 1)
             displayIndex = displayIndex(forLogical: currentPage - 1)
+            restoreTargetPage = currentPage > 1 ? currentPage : nil
             WnacgStore.record(comic: comic, page: currentPage)
+            if let target = restoreTargetPage {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                    guard restoreTargetPage == target else { return }
+                    restoreTargetPage = nil
+                    currentPage = target
+                    sliderValue = Double(target - 1)
+                    WnacgStore.record(comic: comic, page: target)
+                }
+            }
         } catch {
             loadFailed = true
         }

@@ -140,8 +140,6 @@ struct BookshelfView: View {
     @EnvironmentObject var shelf: LocalBookStore
     @EnvironmentObject var downloads: DownloadManager
     @EnvironmentObject var library: LibraryStore
-    @State private var readerRoute: ReaderRoute?
-    @State private var wnacgRoute: WnacgHistoryEntry?
     @State private var presentedItem: ShelfItem?
     @State private var segment = 0        // 0 全部 1 下载 2 导入
     @State private var typeFilter = 0     // 0 全部 1 漫画 2 小说 (全部/导入 segments)
@@ -312,12 +310,6 @@ struct BookshelfView: View {
                 content
             }
             .navigationTitle("书架")
-            .fullScreenCover(item: $readerRoute) { route in
-                ReaderView(route: route)
-            }
-            .fullScreenCover(item: $wnacgRoute) { entry in
-                WnacgReaderView(comic: entry.comic, startPage: entry.page)
-            }
             // Shelf readers present full-screen like the online reader:
             // pushing them kept the tab bar on screen over the pages.
             .fullScreenCover(item: $presentedItem) { item in
@@ -461,18 +453,10 @@ struct BookshelfView: View {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(alignment: .top, spacing: 12) {
                                 ForEach(reads) { read in
-                                    Button {
-                                        switch read {
-                                        case .jm(let albumId, let entry):
-                                            readerRoute = ReaderRoute(
-                                                albumId: albumId,
-                                                albumName: entry.albumName ?? "",
-                                                chapters: [],
-                                                startChapterId: entry.chapterId,
-                                                startPage: entry.page)
-                                        case .wnacg(let entry):
-                                            wnacgRoute = entry
-                                        }
+                                    // Shelf taps land on the detail page
+                                    // first; reading starts from there.
+                                    NavigationLink {
+                                        recentDetail(read)
                                     } label: {
                                         recentReadCell(read)
                                     }
@@ -516,8 +500,24 @@ struct BookshelfView: View {
                                     }
                                     .buttonStyle(.plain)
                                 } else {
-                                    Button { presentedItem = item } label: {
-                                        cell(item)
+                                    Group {
+                                        switch item {
+                                        case .download(let r):
+                                            // Downloaded books also land on
+                                            // the detail page first; the
+                                            // local copy reads from there.
+                                            NavigationLink {
+                                                downloadDetail(r)
+                                            } label: {
+                                                cell(item)
+                                            }
+                                        case .local:
+                                            // Imported files have no online
+                                            // detail page; open directly.
+                                            Button { presentedItem = item } label: {
+                                                cell(item)
+                                            }
+                                        }
                                     }
                                     .buttonStyle(.plain)
                                     .contextMenu {
@@ -579,6 +579,30 @@ struct BookshelfView: View {
         switch item {
         case .download: return false
         case .local(let b): return b.kind != .pdf
+        }
+    }
+
+    @ViewBuilder
+    private func recentDetail(_ read: RecentRead) -> some View {
+        switch read {
+        case .jm(let albumId, _):
+            DetailView(albumId: albumId)
+        case .wnacg(let entry):
+            WnacgDetailView(comic: entry.comic)
+        }
+    }
+
+    @ViewBuilder
+    private func downloadDetail(_ record: DownloadedRecord) -> some View {
+        if record.isWnacg {
+            let aid = record.albumId.hasPrefix("wnacg-")
+                ? String(record.albumId.dropFirst("wnacg-".count))
+                : record.albumId
+            WnacgDetailView(comic: WnacgComic(aid: aid, title: record.title,
+                                              cover: record.cover ?? "",
+                                              pages: record.pages, date: ""))
+        } else {
+            DetailView(albumId: record.albumId)
         }
     }
 

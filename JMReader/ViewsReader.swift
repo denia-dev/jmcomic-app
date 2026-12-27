@@ -37,6 +37,11 @@ struct ReaderView: View {
     @State private var sliderEditEndedAt = Date.distantPast
     @State private var didInit = false
     @State private var displayIndex: Int = 0
+    /// Page being restored on chapter open. While set, the first pages
+    /// appearing at the top of the scroll view must not overwrite the
+    /// saved progress with page 0 before the jump to this page lands.
+    @State private var restoreTarget: Int?
+    @State private var restoreChapterId: String = ""
     /// Scroll mode pull-to-next-chapter transition: the live overscroll
     /// distance driving the next chapter's preview strip, the cover /
     /// reveal flags for the release transition, the chapter being
@@ -150,6 +155,11 @@ struct ReaderView: View {
             }
             .onChange(of: jumpTarget) { target in
                 if let target {
+                    if target != restoreTarget {
+                        // A manual slider jump supersedes the restore.
+                        restoreTarget = nil
+                        currentPage = target
+                    }
                     if paged {
                         displayIndex = displayIndex(forLogical: target)
                     } else {
@@ -174,6 +184,17 @@ struct ReaderView: View {
                     ReaderPageView(chapterId: chapterId, file: file)
                         .id(idx)
                         .onAppear {
+                            if let target = restoreTarget, restoreChapterId == chapterId {
+                                // Restoring: only the target page landing
+                                // ends the restore. Pages appearing at
+                                // the top before the jump are not where
+                                // the user is reading.
+                                guard idx == target else {
+                                    prefetch(after: idx)
+                                    return
+                                }
+                                restoreTarget = nil
+                            }
                             currentPage = idx
                             sliderValue = Double(idx)
                             saveProgress()
@@ -238,6 +259,8 @@ struct ReaderView: View {
         .onChange(of: displayIndex) { newValue in
             let logical = logicalPage(forDisplay: newValue)
             if logical != currentPage {
+                // A real page turn ends any pending restore.
+                restoreTarget = nil
                 currentPage = logical
                 sliderValue = Double(logical)
                 saveProgress()
@@ -377,19 +400,33 @@ struct ReaderView: View {
         chapterName = ch.name
         pages = ch.images
         if !ch.series.isEmpty { seriesFromAPI = ch.series }
-        currentPage = 0
-        sliderValue = 0
-        displayIndex = displayIndex(forLogical: 0)
+        let restorePage = (page > 0 && page < ch.images.count) ? page : nil
+        restoreTarget = restorePage
+        restoreChapterId = id
+        currentPage = restorePage ?? 0
+        sliderValue = Double(restorePage ?? 0)
+        displayIndex = displayIndex(forLogical: restorePage ?? 0)
         loading = false
         loadFailed = false
         readingStats.recordChapter(albumId: route.albumId, episodeId: id)
         readingStats.recordPage(episodeId: id, pageIndex: page, chapterPages: ch.images.count)
-        if page > 0 && page < ch.images.count {
+        if let restorePage {
             // give layout a beat, then jump
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                currentPage = page
-                sliderValue = Double(page)
-                jumpTarget = page
+                guard chapterId == id, restoreTarget == restorePage else { return }
+                currentPage = restorePage
+                sliderValue = Double(restorePage)
+                jumpTarget = restorePage
+            }
+            // If the jump never lands (layout hiccup), end the restore
+            // keeping the restored page as the saved progress instead
+            // of letting the top pages overwrite it with page 0.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                guard chapterId == id, restoreTarget == restorePage else { return }
+                restoreTarget = nil
+                currentPage = restorePage
+                sliderValue = Double(restorePage)
+                saveProgress()
             }
         }
         if !ch.images.isEmpty { prefetch(after: -1) }
@@ -547,8 +584,10 @@ struct ReaderView: View {
 
     private func saveProgress() {
         guard !chapterId.isEmpty else { return }
+        // Closing the reader mid-restore keeps the restored page.
+        let page = (restoreChapterId == chapterId ? restoreTarget : nil) ?? currentPage
         library.saveProgress(albumId: route.albumId, chapterId: chapterId,
-                             chapterName: chapterName, page: currentPage,
+                             chapterName: chapterName, page: page,
                              albumName: route.albumName, chapterIndex: chapterIndex)
     }
 

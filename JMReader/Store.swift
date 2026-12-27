@@ -1194,6 +1194,15 @@ final class LibraryStore: ObservableObject {
         var pdfPage: Int? = nil
     }
 
+    /// One bad progress record must not wipe the whole table:
+    /// decode per entry and drop only the broken ones.
+    private struct LossyProgressEntry: Decodable {
+        var entry: ProgressEntry?
+        init(from decoder: Decoder) throws {
+            entry = try? ProgressEntry(from: decoder)
+        }
+    }
+
     private let favURL: URL
     private let progKey = "jm.progress.v1"
     private let favDatesKey = "jm.favdates.v1"
@@ -1206,8 +1215,8 @@ final class LibraryStore: ObservableObject {
             favorites = list
         }
         if let data = UserDefaults.standard.data(forKey: progKey),
-           let map = try? JSONDecoder().decode([String: ProgressEntry].self, from: data) {
-            progress = map
+           let map = try? JSONDecoder().decode([String: LossyProgressEntry].self, from: data) {
+            progress = map.compactMapValues { $0.entry }
         }
         if let data = UserDefaults.standard.data(forKey: favDatesKey),
            let map = try? JSONDecoder().decode([String: Double].self, from: data) {

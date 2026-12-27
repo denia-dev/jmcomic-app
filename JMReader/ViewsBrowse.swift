@@ -1407,6 +1407,11 @@ struct DetailView: View {
     /// stack's visual order one step behind (the reader ran underneath the
     /// detail/author views and only surfaced after they were popped).
     @State private var readerRoute: ReaderRoute?
+    @State private var showDownloaded = false
+
+    private var downloadedRecord: DownloadedRecord? {
+        downloads.store.record(for: albumId)
+    }
 
     private var asComic: Comic? {
         guard let d = detail else { return nil }
@@ -1480,9 +1485,15 @@ struct DetailView: View {
                 VStack(spacing: 12) {
                     Text("加载失败").font(.headline)
                     Button("重试") { Task { await load() } }
+                    // A downloaded copy stays readable offline even
+                    // when the detail payload cannot load.
+                    if downloadedRecord != nil { downloadedButton }
                 }
             } else {
-                ProgressView("加载中…")
+                VStack(spacing: 12) {
+                    ProgressView("加载中…")
+                    if downloadedRecord != nil { downloadedButton }
+                }
             }
         }
         .navigationBarTitleDisplayMode(.inline)
@@ -1518,6 +1529,12 @@ struct DetailView: View {
         .swipeAnywhereBack { dismiss() }
         .fullScreenCover(item: $readerRoute) { route in
             ReaderView(route: route)
+        }
+        .fullScreenCover(isPresented: $showDownloaded) {
+            if let rec = downloadedRecord {
+                LocalPdfView(url: rec.fileURL, title: rec.title,
+                             chapters: rec.chapterMarks ?? [], record: rec)
+            }
         }
         .alert("提示", isPresented: Binding(
             get: { favAlert != nil },
@@ -1656,8 +1673,14 @@ struct DetailView: View {
                 ?? p.chapterIndex.flatMap { d.chapters.indices.contains($0) ? d.chapters[$0] : nil }
                 ?? d.chapters.first { $0.name == p.chapterName }
         }
-        let targetChapter = matched?.id ?? prog?.chapterId ?? d.firstChapterId
-        let targetPage = matched != nil ? prog!.page : 0
+        let progChapterId = prog?.chapterId ?? ""
+        let targetChapter = matched?.id
+            ?? (!progChapterId.isEmpty ? progChapterId : d.firstChapterId)
+        // Single-chapter books have an empty chapter list, so nothing
+        // can match; their progress page still applies. Same when the
+        // target chapter is the progress chapter itself.
+        let targetPage = (matched != nil || d.chapters.isEmpty
+                          || targetChapter == progChapterId) ? (prog?.page ?? 0) : 0
         let route = ReaderRoute(albumId: d.id, albumName: d.name, chapters: d.chapters,
                                 startChapterId: targetChapter, startPage: targetPage)
         return Button { readerRoute = route } label: {
@@ -1670,12 +1693,21 @@ struct DetailView: View {
         .padding(.horizontal, 16).padding(.top, 16)
     }
 
+    private var downloadedButton: some View {
+        Button { showDownloaded = true } label: {
+            Label("阅读已下载", systemImage: "checkmark.circle.fill")
+                .font(.headline).foregroundColor(.green)
+                .frame(maxWidth: .infinity).padding(.vertical, 12)
+                .background(Color.white.opacity(0.08)).cornerRadius(12)
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 16)
+    }
+
     @ViewBuilder
     private func downloadButton(_ d: AlbumDetail) -> some View {
         if downloads.store.record(for: d.id) != nil {
-            Label("已下载，可在「文件」App 里打开", systemImage: "checkmark.circle.fill")
-                .font(.subheadline).foregroundColor(.green)
-                .padding(.horizontal, 16).padding(.top, 12)
+            downloadedButton.padding(.top, 10)
         } else if let job = downloads.job(for: d.id) {
             DownloadProgressStrip(job: job)
                 .padding(.horizontal, 16).padding(.top, 14)
