@@ -16,6 +16,7 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.*
@@ -649,22 +650,44 @@ fun ReaderScreen(dest: ReaderDest, router: Router) {
                         Text("$pageNow / ${files.size}", fontSize = 12.sp, color = Color.White.copy(alpha = 0.8f))
                         ReaderBrightnessButton()
                     }
-                    Row(
-                        Modifier.fillMaxWidth().padding(horizontal = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        TextButton(onClick = {
-                            mode = if (mode == "page") "scroll" else "page"
-                            Settings.updateReaderMode(mode)
-                            if (mode == "page") pageIdx = (scrollPage - 1).coerceIn(0, maxOf(0, files.size - 1))
-                        }) { Text(if (mode == "page") "翻页模式 · 切回滚动" else "滚动模式 · 切到翻页", color = Pink, fontSize = 12.sp) }
-                        Spacer(Modifier.weight(1f))
-                        if (mode == "page") {
-                            TextButton(onClick = { rtl = !rtl; Settings.updateReaderRtl(rtl) }) {
-                                Text(if (rtl) "方向：从右往左" else "方向：从左往右", color = Pink, fontSize = 12.sp)
-                            }
-                        }
+                }
+            }
+
+            // Mode switch: small translucent capsule tucked in the
+            // bottom corner so it stays off the page artwork.
+            AnimatedVisibility(
+                visible = chromeVisible,
+                enter = fadeIn(),
+                exit = fadeOut(),
+                modifier = Modifier.align(Alignment.BottomEnd)
+                    .windowInsetsPadding(WindowInsets.navigationBars)
+                    .padding(end = 10.dp, bottom = 72.dp)
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (mode == "page") {
+                        Text(
+                            if (rtl) "从右往左" else "从左往右",
+                            color = Pink, fontSize = 10.sp,
+                            modifier = Modifier
+                                .background(Color.Black.copy(alpha = 0.45f), RoundedCornerShape(50))
+                                .border(0.5.dp, Pink.copy(alpha = 0.55f), RoundedCornerShape(50))
+                                .clickable { rtl = !rtl; Settings.updateReaderRtl(rtl) }
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
                     }
+                    Text(
+                        if (mode == "page") "翻页 · 切滚动" else "滚动 · 切翻页",
+                        color = Pink, fontSize = 10.sp,
+                        modifier = Modifier
+                            .background(Color.Black.copy(alpha = 0.45f), RoundedCornerShape(50))
+                            .border(0.5.dp, Pink.copy(alpha = 0.55f), RoundedCornerShape(50))
+                            .clickable {
+                                mode = if (mode == "page") "scroll" else "page"
+                                Settings.updateReaderMode(mode)
+                                if (mode == "page") pageIdx = (scrollPage - 1).coerceIn(0, maxOf(0, files.size - 1))
+                            }
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
                 }
             }
 
