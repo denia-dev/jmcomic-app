@@ -12,8 +12,8 @@ android {
         applicationId = "com.denia.jmreader"
         minSdk = 26
         targetSdk = 35
-        versionCode = 57
-        versionName = "2.42"
+        versionCode = 58
+        versionName = "2.43"
     }
 
     // Persistent debug key (kept OUTSIDE the repo, in the local workspace) so
