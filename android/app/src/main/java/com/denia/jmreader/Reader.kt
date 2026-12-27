@@ -59,6 +59,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
@@ -67,24 +69,84 @@ import java.util.concurrent.ConcurrentHashMap
  * preload warms it, and ReaderPage reads through it, so flipping to the
  * next chapter shows its first pages instantly. Capped; eldest evicted. */
 object ReaderCache {
-    private val map = object : LinkedHashMap<String, Bitmap>(32, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Bitmap>): Boolean = size > 28
-    }
+    private const val MAX_ENTRIES = 28
+    private const val MAX_BYTES = 96L * 1024 * 1024
+    private val map = LinkedHashMap<String, Bitmap>(32, 0.75f, true)
+    private var totalBytes = 0L
     private val loadScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val inFlight = ConcurrentHashMap<String, Deferred<Bitmap>>()
-    @Synchronized fun get(chapterId: String, file: String): Bitmap? = map["$chapterId/$file"]
-    @Synchronized fun put(chapterId: String, file: String, bmp: Bitmap) { map["$chapterId/$file"] = bmp }
+    // Bound page fetching/decoding so visible pages are not starved by
+    // preloads all racing the image pool at once.
+    private val fetchSem = Semaphore(4)
+    private val decodeSem = Semaphore(2)
 
-    /** 合并同页并发请求（可见页与预加载不会重复拉图），反混淆在后台线程执行。 */
+    @Synchronized fun get(chapterId: String, file: String): Bitmap? = map["$chapterId/$file"]
+
+    @Synchronized fun put(chapterId: String, file: String, bmp: Bitmap) {
+        val key = "$chapterId/$file"
+        map.remove(key)?.let { totalBytes -= it.allocationByteCount }
+        map[key] = bmp
+        totalBytes += bmp.allocationByteCount
+        trimLocked()
+    }
+
+    @Synchronized private fun trimLocked() {
+        val it = map.entries.iterator()
+        while ((map.size > MAX_ENTRIES || totalBytes > MAX_BYTES) && it.hasNext()) {
+            val e = it.next()
+            totalBytes -= e.value.allocationByteCount
+            it.remove()
+        }
+    }
+
+    /** Drop half the cache to make room after an OOM. */
+    @Synchronized fun trimForOom() {
+        val target = totalBytes / 2
+        val it = map.entries.iterator()
+        while (totalBytes > target && it.hasNext()) {
+            val e = it.next()
+            totalBytes -= e.value.allocationByteCount
+            it.remove()
+        }
+    }
+
+    private suspend fun decodeProtected(bytes: ByteArray, chapterId: String, file: String): Bitmap =
+        decodeSem.withPermit {
+            withContext(Dispatchers.Default) {
+                try {
+                    Descramble.decode(bytes, chapterId, file)
+                } catch (oom: OutOfMemoryError) {
+                    trimForOom()
+                    System.gc()
+                    try {
+                        Descramble.decode(bytes, chapterId, file)
+                    } catch (_: OutOfMemoryError) {
+                        throw IllegalStateException("图片内存不足")
+                    }
+                }
+            }
+        }
+
+    /** 合并同页并发请求（可见页与预加载不会重复拉图），反混淆在后台线程执行。
+     *  解码失败说明胜出节点给了坏图：熔断该节点并排除它换线重试一次。 */
     suspend fun getOrLoad(chapterId: String, file: String): Bitmap {
         get(chapterId, file)?.let { return it }
         val key = "$chapterId/$file"
         val deferred = inFlight.computeIfAbsent(key) {
             loadScope.async {
                 try {
-                    val bytes = JmApi.fetchPhoto(chapterId, file)
-                    val decoded = withContext(Dispatchers.Default) {
-                        Descramble.decode(bytes, chapterId, file)
+                    val (host, bytes) = fetchSem.withPermit {
+                        JmApi.fetchPhotoWithHost(chapterId, file)
+                    }
+                    val decoded = try {
+                        decodeProtected(bytes, chapterId, file)
+                    } catch (e: IllegalStateException) {
+                        if (e.message != "图片解码失败") throw e
+                        Lines.markImgHostFailed(host)
+                        val retryBytes = fetchSem.withPermit {
+                            JmApi.fetchPhotoWithHost(chapterId, file, excludeHost = host).second
+                        }
+                        decodeProtected(retryBytes, chapterId, file)
                     }
                     put(chapterId, file, decoded)
                     decoded
@@ -194,6 +256,7 @@ fun ReaderScreen(dest: ReaderDest, router: Router) {
     val chapterId = cur.chapterId
     var chapter by remember(chapterId) { mutableStateOf<JSONObject?>(ReaderDataCache.get(chapterId)) }
     var error by remember(chapterId) { mutableStateOf<String?>(null) }
+    var retryChapterTick by remember(chapterId) { mutableIntStateOf(0) }
     var nextPreview by remember(chapterId) { mutableStateOf<Bitmap?>(null) }
     var nextInfo by remember(chapterId) { mutableStateOf<Pair<String, String>?>(null) }
     val preloadScope = remember { CoroutineScope(SupervisorJob() + Dispatchers.IO) }
@@ -309,7 +372,8 @@ fun ReaderScreen(dest: ReaderDest, router: Router) {
         }
     }
 
-    LaunchedEffect(chapterId) {
+    LaunchedEffect(chapterId, retryChapterTick) {
+        if (retryChapterTick > 0) error = null
         runCatching { listState.scrollToItem(0) }
         var ch = chapter
         if (ch == null) {
@@ -317,13 +381,19 @@ fun ReaderScreen(dest: ReaderDest, router: Router) {
                 ch = JmApi.chapter(chapterId)
                 ReaderDataCache.put(chapterId, ch)
                 chapter = ch
-            } catch (e: Exception) { error = e.message; return@LaunchedEffect }
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                // Never leave error null here: the screen would spin
+                // forever with no retry entry.
+                error = e.message?.takeIf { it.isNotBlank() } ?: "章节加载失败，请重试"
+                return@LaunchedEffect
+            }
         }
         // Scroll-mode resume: land on the recorded page once the chapter
         // (and thus its page count) is known.
         val resumeIdx = cur.startPage - 1
         if (resumeIdx > 0) {
-            val count = ch.optJSONArray("images")?.length() ?: 0
+            val count = JmApi.chapterImages(ch).size
             if (count > 0) runCatching {
                 listState.scrollToItem(resumeIdx.coerceIn(0, count - 1))
             }
@@ -343,10 +413,11 @@ fun ReaderScreen(dest: ReaderDest, router: Router) {
             preloadJob?.cancel()
             preloadJob = preloadScope.launch {
                 try {
+                    // Let the visible pages of this chapter go first.
+                    delay(1_200L)
                     val nch = JmApi.chapter(next.first, preferSingleHost = true)
                     ReaderDataCache.put(next.first, nch)
-                    val nimgs = nch.optJSONArray("images")
-                    val nfiles = (0 until (nimgs?.length() ?: 0)).map { nimgs!!.optString(it) }
+                    val nfiles = JmApi.chapterImages(nch)
                     for ((n, f) in nfiles.take(6).withIndex()) {
                         if (ReaderCache.get(next.first, f) == null) {
                             ReaderCache.getOrLoad(next.first, f)
@@ -370,11 +441,10 @@ fun ReaderScreen(dest: ReaderDest, router: Router) {
         if (ch == null) {
             Column(Modifier.fillMaxSize()) {
                 TopBar(title = cur.albumTitle) { router.pop() }
-                if (error != null) ErrorText(error!!) else LoadingBox()
+                if (error != null) ErrorText(error!!) { retryChapterTick++ } else LoadingBox()
             }
         } else {
-            val imagesArr = ch.optJSONArray("images")
-            val files = (0 until (imagesArr?.length() ?: 0)).map { imagesArr!!.optString(it) }
+            val files = JmApi.chapterImages(ch)
             val series = parseSeries(ch, chapterId)
             val curIdx = series.indexOfFirst { it.first == chapterId }
             val scrollPage by remember { derivedStateOf { (listState.firstVisibleItemIndex + 1).coerceIn(1, maxOf(1, files.size)) } }
@@ -394,6 +464,7 @@ fun ReaderScreen(dest: ReaderDest, router: Router) {
                 if (files.isEmpty()) return@LaunchedEffect
                 val start = pageNow.coerceAtMost(files.size)
                 val end = (start + 4).coerceAtMost(files.size)
+                delay(250L)
                 withContext(Dispatchers.IO) {
                     for (i in start until end) {
                         val f = files[i]
@@ -752,17 +823,17 @@ fun ReaderChapterSheet(
 @Composable
 private fun ReaderPage(chapterId: String, file: String) {
     var bmp by remember(chapterId, file) { mutableStateOf<Bitmap?>(ReaderCache.get(chapterId, file)) }
-    var failed by remember(chapterId, file) { mutableStateOf(false) }
+    var failed by remember(chapterId, file) { mutableStateOf<String?>(null) }
     var retryTick by remember(chapterId, file) { mutableIntStateOf(0) }
     LaunchedEffect(chapterId, file, retryTick) {
         if (bmp != null) return@LaunchedEffect
-        failed = false
+        failed = null
         try {
             bmp = ReaderCache.getOrLoad(chapterId, file)
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
-            failed = true
+        } catch (t: Throwable) {
+            failed = t.message?.takeIf { it.isNotBlank() } ?: "未知错误"
         }
     }
     val b = bmp
@@ -774,10 +845,10 @@ private fun ReaderPage(chapterId: String, file: String) {
     } else {
         Box(
             Modifier.fillMaxWidth().aspectRatio(0.72f)
-                .then(if (failed) Modifier.clickable { retryTick++ } else Modifier),
+                .then(if (failed != null) Modifier.clickable { retryTick++ } else Modifier),
             contentAlignment = Alignment.Center
         ) {
-            if (failed) Text("这一页加载失败，点此重试", color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
+            if (failed != null) Text("这一页加载失败（$failed），点此重试", color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
             else CircularProgressIndicator(color = Pink)
         }
     }

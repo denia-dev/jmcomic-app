@@ -707,9 +707,8 @@ object DownloadManager {
                             while (result == null && attempt < 3) {
                                 attempt++
                                 try {
-                                    val arr = JmApi.chapter(cid, preferSingleHost = true).optJSONArray("images")
-                                    result = (0 until (arr?.length() ?: 0))
-                                        .map { arr!!.optString(it) }
+                                    result = JmApi.chapterImages(
+                                        JmApi.chapter(cid, preferSingleHost = true))
                                 } catch (e: Exception) {
                                     if (attempt < 3) kotlinx.coroutines.delay(400L * attempt)
                                 }
