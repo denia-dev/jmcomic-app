@@ -142,6 +142,7 @@ struct BookshelfView: View {
     @EnvironmentObject var library: LibraryStore
     @State private var readerRoute: ReaderRoute?
     @State private var wnacgRoute: WnacgHistoryEntry?
+    @State private var presentedItem: ShelfItem?
     @State private var segment = 0        // 0 全部 1 下载 2 导入
     @State private var typeFilter = 0     // 0 全部 1 漫画 2 小说 (全部/导入 segments)
     @State private var dlCategory = "__all__"   // downloads segment: JM category filter
@@ -316,6 +317,13 @@ struct BookshelfView: View {
             }
             .fullScreenCover(item: $wnacgRoute) { entry in
                 WnacgReaderView(comic: entry.comic, startPage: entry.page)
+            }
+            // Shelf readers present full-screen like the online reader:
+            // pushing them kept the tab bar on screen over the pages.
+            .fullScreenCover(item: $presentedItem) { item in
+                ShelfPresentedReader(showClose: needsCloseButton(item)) {
+                    destination(for: item)
+                }
             }
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -508,7 +516,7 @@ struct BookshelfView: View {
                                     }
                                     .buttonStyle(.plain)
                                 } else {
-                                    NavigationLink { destination(for: item) } label: {
+                                    Button { presentedItem = item } label: {
                                         cell(item)
                                     }
                                     .buttonStyle(.plain)
@@ -562,6 +570,15 @@ struct BookshelfView: View {
         case 1: return "在漫画详情页下载的书会出现在这里"
         case 2: return "点右上角导入自己的漫画或小说\n支持 CBZ / ZIP / PDF / EPUB / TXT"
         default: return "下载的书和导入的漫画、小说都会放在这里"
+        }
+    }
+
+    /// PDF readers carry their own back button in the chrome overlay;
+    /// the comic/novel readers relied on the navigation bar's.
+    private func needsCloseButton(_ item: ShelfItem) -> Bool {
+        switch item {
+        case .download: return false
+        case .local(let b): return b.kind != .pdf
         }
     }
 
@@ -752,7 +769,34 @@ struct LocalComicReaderView: View {
         .background(Color.black)
         .navigationTitle(book.title)
         .navigationBarTitleDisplayMode(.inline)
+        .hideTabBar()
         .onDisappear { shelf.noteReaderClosed() }
+    }
+}
+
+/// Full-screen wrapper for shelf readers: its own navigation stack so
+/// titles/toolbars keep working, plus a close button for the readers
+/// that have no chrome of their own.
+private struct ShelfPresentedReader<Content: View>: View {
+    let showClose: Bool
+    @ViewBuilder var content: Content
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            if showClose {
+                content
+                    .toolbar {
+                        ToolbarItem(placement: .topBarLeading) {
+                            Button { dismiss() } label: {
+                                Image(systemName: "xmark")
+                            }
+                        }
+                    }
+            } else {
+                content
+            }
+        }
     }
 }
 
@@ -823,7 +867,7 @@ struct NovelReaderView: View {
         }
         .navigationTitle(book.title)
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar(.hidden, for: .tabBar)
+        .hideTabBar()
         .toolbar(chromeHidden ? .hidden : .visible, for: .navigationBar)
         .statusBarHidden(chromeHidden)
         .toolbar {

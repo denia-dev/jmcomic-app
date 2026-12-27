@@ -64,7 +64,7 @@ struct LocalPdfView: View {
             if showChrome { chromeOverlay }
         }
         .toolbar(.hidden, for: .navigationBar)
-        .toolbar(.hidden, for: .tabBar)
+        .hideTabBar()
         // Same as the online reader: page mode owns sideways drags,
         // so both back gestures stay off while paging horizontally.
         .restoreSwipeBack(enabled: !paged)

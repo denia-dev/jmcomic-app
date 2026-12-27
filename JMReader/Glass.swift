@@ -24,6 +24,18 @@ extension View {
             self
         }
     }
+
+    /// Hide the tab bar in readers. iOS 26 replaced the toolbar
+    /// visibility spelling; the old one stopped taking effect for
+    /// pushed readers on iOS 27 (shelf downloads kept the tab bar).
+    @ViewBuilder
+    func hideTabBar() -> some View {
+        if #available(iOS 26.0, *) {
+            self.toolbarVisibility(.hidden, for: .tabBar)
+        } else {
+            self.toolbar(.hidden, for: .tabBar)
+        }
+    }
 }
 
 // MARK: - swipe back
