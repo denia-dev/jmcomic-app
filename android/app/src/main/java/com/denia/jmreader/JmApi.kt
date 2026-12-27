@@ -4,10 +4,11 @@ import android.graphics.BitmapFactory
 import android.util.Base64
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -28,6 +29,7 @@ import org.json.JSONObject
 import java.io.IOException
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import javax.crypto.Cipher
@@ -78,6 +80,27 @@ object JmApi {
         .callTimeout(12, TimeUnit.SECONDS)
         .build()
     @Volatile private var versionBootstrapped = false
+
+    /** Detached scope for race attempts: a child stuck in un-cancellable
+     *  DNS must never hold the caller past its budget, so attempts are
+     *  cancelled but never awaited by the racing function. */
+    private val raceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private fun hostLabel(host: String): String =
+        host.removePrefix("www.").split(".").takeLast(2).joinToString(".")
+
+    private fun resultLabel(e: Throwable): String = when {
+        e is ApiException && e.isBusinessError -> "业务错误"
+        e is ApiException && (e.message?.contains("空") == true) -> "空内容"
+        e is ApiException && e.statusCode > 0 -> "HTTP${e.statusCode}"
+        e is ApiException && (e.message?.contains("超时") == true) -> "超时"
+        e is java.net.UnknownHostException -> "DNS失败"
+        e is IOException -> "网络错误"
+        else -> "失败"
+    }
+
+    private fun lineSummary(hosts: List<String>, results: Map<String, String>): String =
+        hosts.take(8).joinToString("、") { "${hostLabel(it)}:${results[it] ?: "超时"}" }
 
     class ApiException(
         message: String,
@@ -144,11 +167,11 @@ object JmApi {
         if (versionBootstrapped) return
         val hosts = Lines.orderedApiHosts()
         if (hosts.isEmpty()) { versionBootstrapped = true; return }
-        val found = coroutineScope {
+        val found = run {
             val winner = CompletableDeferred<String?>()
             val remaining = AtomicInteger(hosts.size)
             val jobs = hosts.map { host ->
-                launch(Dispatchers.IO) {
+                raceScope.launch {
                     try {
                         val v = try { fetchVersion(host) }
                             catch (e: CancellationException) { throw e }
@@ -284,42 +307,47 @@ object JmApi {
             if (validator != null && !validator(res)) throw ApiException("线路返回空内容")
             recordApiWinner(hosts[0]); return res
         }
-        return coroutineScope {
-            val winner = CompletableDeferred<Pair<String, Any>?>()
-            val remaining = AtomicInteger(hosts.size)
-            val businessErr = AtomicReference<ApiException?>(null)
-            val lastErr = AtomicReference<Throwable?>(null)
-            val jobs = hosts.map { host ->
-                launch(Dispatchers.IO) {
-                    try {
-                        val res = executeOnce("GET", path, params, null, host = host)
-                        if (validator != null && !validator(res))
-                            throw ApiException("线路返回空内容")
-                        if (winner.complete(host to res)) recordApiWinner(host)
-                    } catch (e: CancellationException) { throw e }
-                    catch (e: Throwable) {
-                        if (e is ApiException && e.isBusinessError)
-                            businessErr.compareAndSet(null, e)
-                        else lastErr.set(e)
-                    } finally {
-                        if (remaining.decrementAndGet() == 0) winner.complete(null)
-                    }
+        val winner = CompletableDeferred<Pair<String, Any>?>()
+        val remaining = AtomicInteger(hosts.size)
+        val businessErr = AtomicReference<ApiException?>(null)
+        val lastErr = AtomicReference<Throwable?>(null)
+        val results = ConcurrentHashMap<String, String>()
+        val jobs = hosts.map { host ->
+            raceScope.launch {
+                try {
+                    val res = executeOnce("GET", path, params, null, host = host)
+                    if (validator != null && !validator(res))
+                        throw ApiException("线路返回空内容")
+                    results[host] = "成功"
+                    if (winner.complete(host to res)) recordApiWinner(host)
+                } catch (e: CancellationException) { throw e }
+                catch (e: Throwable) {
+                    results[host] = resultLabel(e)
+                    if (e is ApiException && e.isBusinessError)
+                        businessErr.compareAndSet(null, e)
+                    else lastErr.set(e)
+                } finally {
+                    if (remaining.decrementAndGet() == 0) winner.complete(null)
                 }
             }
-            // Hard cap: DNS black-holes never fire OkHttp callbacks, so
-            // awaiting the winner alone can spin forever (chapter load).
-            val won = try {
-                withTimeoutOrNull(15_000L) { winner.await() }
-                    ?: throw ApiException("请求超时（15秒），请检查网络或切换线路")
-            } finally {
-                jobs.forEach { it.cancel() }
-            }
-            if (won != null) return@coroutineScope won.second
-            businessErr.get()?.let { throw it }
-            val err = lastErr.get()
-            if (err is ApiException && !err.message.isNullOrBlank()) throw err
-            throw ApiException("网络连接失败，请检查网络后重试")
         }
+        // Hard cap in a detached scope: attempts stuck in un-cancellable
+        // DNS are cancelled but never awaited, so this always returns
+        // within budget (coroutineScope would wait for them forever).
+        val won = try {
+            withTimeoutOrNull(15_000L) { winner.await() }
+        } finally {
+            jobs.forEach { it.cancel() }
+        }
+        if (won != null) return won.second
+        val summary = lineSummary(hosts, results)
+        businessErr.get()?.let {
+            throw ApiException("${it.message} 线路：$summary", it.statusCode, true)
+        }
+        val err = lastErr.get()
+        if (err is ApiException && !err.message.isNullOrBlank())
+            throw ApiException("${err.message} 线路：$summary", err.statusCode)
+        throw ApiException("请求超时（15秒） 线路：$summary")
     }
 
     /** POST 串行：可重试（登录、签到）按序试全部线路；开关类只发一次。 */
@@ -537,7 +565,8 @@ object JmApi {
                     else { sawEmpty.set(true); false }
                 })
         } catch (e: ApiException) {
-            if (sawEmpty.get() && !e.isBusinessError)
+            if (sawEmpty.get() && !e.isBusinessError &&
+                e.message?.contains("线路：") != true)
                 throw ApiException("章节图片列表暂不可用，请重试或切换线路")
             throw e
         }
