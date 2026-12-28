@@ -205,18 +205,18 @@ fun HomeScreen(router: Router, account: AccountStore, goProfile: () -> Unit) {
         Surface(shape = RoundedCornerShape(50),
             color = MaterialTheme.colorScheme.surfaceVariant,
             modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp)) {
-            Row(Modifier.padding(3.dp)) {
+            Row(Modifier.padding(2.dp)) {
                 listOf("jm" to "JM", "wnacg" to "紳士").forEach { (value, label) ->
                     val sel = Settings.homeSource == value
                     Surface(shape = RoundedCornerShape(50),
                         color = if (sel) Pink else Color.Transparent,
                         modifier = Modifier.weight(1f).clickable { Settings.updateHomeSource(value) }) {
-                        Text(label, fontSize = 13.sp,
+                        Text(label, fontSize = 12.sp,
                             fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
                             color = if (sel) Color.White
                                     else MaterialTheme.colorScheme.onSurfaceVariant,
                             textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                            modifier = Modifier.fillMaxWidth().padding(vertical = 7.dp))
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp))
                     }
                 }
             }
@@ -343,8 +343,8 @@ private val SEARCH_ORDERS = listOf("最新" to "mr", "最多观看" to "mv", "�
 
 @Composable
 fun OptionChipRow(options: List<String>, selected: Int, onSelect: (Int) -> Unit) {
-    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp),
-        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp)) {
+    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp),
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 3.dp)) {
         items(options.size) { i ->
             val sel = i == selected
             Surface(
@@ -353,9 +353,9 @@ fun OptionChipRow(options: List<String>, selected: Int, onSelect: (Int) -> Unit)
                 border = if (sel) null else androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                 modifier = Modifier.clickable { onSelect(i) }
             ) {
-                Text(options[i], fontSize = 13.sp,
+                Text(options[i], fontSize = 12.sp,
                     color = if (sel) Color.White else MaterialTheme.colorScheme.onSurface,
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp))
+                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp))
             }
         }
     }

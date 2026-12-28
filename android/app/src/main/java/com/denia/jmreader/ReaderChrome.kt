@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
@@ -39,6 +40,23 @@ import kotlin.math.roundToInt
  */
 private val ReaderBarColor = Color(0xE0141418)
 private val ReaderBarBorder = Color.White.copy(alpha = 0.14f)
+
+/**
+ * In-app brightness dimming: a black translucent layer over the pages
+ * (under the chrome bars) whose alpha follows the brightness setting.
+ * Works everywhere, including emulators where the window brightness
+ * attribute has no effect. No clickable/pointerInput, so touches and
+ * scroll gestures pass straight through to the content below.
+ * Unset (-1) means no dimming.
+ */
+@Composable
+fun ReaderDimOverlay() {
+    val level = Settings.readerBrightness
+    if (level < 0f) return
+    val alpha = ((1f - level.coerceIn(0f, 1f)) * 0.75f).coerceIn(0f, 0.75f)
+    if (alpha <= 0f) return
+    Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = alpha)))
+}
 
 @Composable
 fun ReaderTopBar(

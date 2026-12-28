@@ -256,6 +256,8 @@ fun PdfViewerScreen(file: File, onBack: () -> Unit) {
             }
         }
 
+        ReaderDimOverlay()
+
         // Top chrome (overlay): shared translucent bar.
         AnimatedVisibility(
             visible = chromeVisible,

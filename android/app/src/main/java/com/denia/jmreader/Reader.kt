@@ -190,32 +190,16 @@ private fun Context.findActivity(): Activity? = when (this) {
     else -> null
 }
 
-/** In-reader brightness: drives this window only (system setting
- * untouched), restored to the previous window value on exit. The
- * chosen level persists in Settings and is re-applied next entry;
- * never set (-1) leaves the window following the system. */
+/** In-reader brightness is applied as an in-app dim overlay
+ * (ReaderDimOverlay) so it works on emulators too, where the window
+ * brightness attribute is ignored. Kept as a no-op hook so existing
+ * call sites stay valid; the level itself lives in Settings. */
 @Composable
 fun ReaderBrightnessEffect() {
-    val context = LocalContext.current
-    DisposableEffect(Unit) {
-        val window = context.findActivity()?.window
-        val original = window?.attributes?.screenBrightness ?: -1f
-        if (Settings.readerBrightness >= 0f && window != null) {
-            window.attributes = window.attributes.apply {
-                screenBrightness = Settings.readerBrightness
-            }
-        }
-        onDispose {
-            window?.let {
-                it.attributes = it.attributes.apply { screenBrightness = original }
-            }
-        }
-    }
 }
 
 @Composable
 fun ReaderBrightnessRow() {
-    val context = LocalContext.current
     var level by remember {
         mutableFloatStateOf(Settings.readerBrightness.takeIf { it >= 0f } ?: 0.7f)
     }
@@ -229,9 +213,6 @@ fun ReaderBrightnessRow() {
             onValueChange = { v ->
                 level = v
                 Settings.updateReaderBrightness(v)
-                context.findActivity()?.window?.let { w ->
-                    w.attributes = w.attributes.apply { screenBrightness = v }
-                }
             },
             valueRange = 0.05f..1f,
             colors = SliderDefaults.colors(thumbColor = Pink, activeTrackColor = Pink),
@@ -626,6 +607,8 @@ fun ReaderScreen(dest: ReaderDest, router: Router) {
                     }
                 }
             }
+
+            ReaderDimOverlay()
 
             // Top chrome (overlay): shared translucent bar.
             AnimatedVisibility(

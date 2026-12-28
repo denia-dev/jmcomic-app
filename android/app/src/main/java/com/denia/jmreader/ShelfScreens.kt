@@ -331,7 +331,34 @@ fun BookshelfScreen(router: Router) {
                 }) { item ->
                     when (item) {
                         is ShelfItem.Dl -> DownloadCell(item.file, context,
-                            onOpen = { if (item.file.extension == "pdf") router.push(PdfDest(item.file.absolutePath)) },
+                            onOpen = {
+                                // Downloaded books land on the detail page
+                                // first (like recent reads); the detail page
+                                // offers opening the local PDF. Files with
+                                // no usable record id keep opening directly.
+                                val albumId = DownloadManager.albumIdOf(context, item.file)
+                                when {
+                                    DownloadManager.sourceOf(context, item.file) == "wnacg" ||
+                                        albumId.startsWith("wnacg-") -> {
+                                        val aid = albumId.removePrefix("wnacg-")
+                                        if (aid.isNotEmpty() && aid.all { it.isDigit() }) {
+                                            val known = WnacgStore.history()
+                                                .firstOrNull { it.aid == aid }
+                                            router.push(WnacgDetailDest(known?.comic
+                                                ?: WnacgComic(aid,
+                                                    DownloadManager.titleOf(context, item.file),
+                                                    DownloadManager.coverOf(context, item.file),
+                                                    0, "")))
+                                        } else if (item.file.extension == "pdf") {
+                                            router.push(PdfDest(item.file.absolutePath))
+                                        }
+                                    }
+                                    albumId.isNotEmpty() && albumId.all { it.isDigit() } ->
+                                        router.push(DetailDest(albumId))
+                                    item.file.extension == "pdf" ->
+                                        router.push(PdfDest(item.file.absolutePath))
+                                }
+                            },
                             onLongPress = { deleteDl = item.file },
                             selecting = selecting,
                             selected = selection.contains(itemKey(item)),
@@ -613,6 +640,7 @@ private fun LocalComicReaderScreen(book: LocalBook, router: Router) {
                     contentScale = ContentScale.FillWidth, modifier = Modifier.fillMaxWidth())
             }
         }
+        ReaderDimOverlay()
         AnimatedVisibility(
             visible = chromeVisible,
             enter = androidx.compose.animation.fadeIn() +

@@ -1423,14 +1423,17 @@ fun WnacgDetailScreen(dest: WnacgDetailDest, router: Router) {
                     downloaded || dlTask?.state == DownloadManager.State.DONE -> {
                         Surface(shape = RoundedCornerShape(12.dp),
                             color = Color(0xFF2ECC71).copy(alpha = 0.15f),
-                            modifier = Modifier.fillMaxWidth().height(48.dp)) {
+                            modifier = Modifier.fillMaxWidth().height(48.dp).clickable {
+                                DownloadManager.fileFor(context, "wnacg-${comic.aid}")
+                                    ?.let { router.push(PdfDest(it.absolutePath)) }
+                            }) {
                             Row(horizontalArrangement = Arrangement.Center,
                                 verticalAlignment = Alignment.CenterVertically,
                                 modifier = Modifier.fillMaxSize()) {
                                 Icon(Icons.Default.CheckCircle, contentDescription = null,
                                     tint = Color(0xFF2ECC71), modifier = Modifier.size(18.dp))
                                 Spacer(Modifier.width(6.dp))
-                                Text("已下载", color = Color(0xFF2ECC71),
+                                Text("已下载 · 点开阅读", color = Color(0xFF2ECC71),
                                     fontSize = 15.sp, fontWeight = FontWeight.Bold)
                             }
                         }
@@ -1943,6 +1946,8 @@ fun WnacgReaderScreen(dest: WnacgReaderDest, router: Router) {
                 }
             }
         }
+
+        ReaderDimOverlay()
 
         if (urls.isNotEmpty()) {
             AnimatedVisibility(

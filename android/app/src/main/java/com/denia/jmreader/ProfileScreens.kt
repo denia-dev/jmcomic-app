@@ -840,15 +840,21 @@ fun DetailScreen(dest: DetailDest, router: Router, account: AccountStore, librar
                                 toast = "已收藏"
                             }
                         }, modifier = Modifier.weight(1f), shape = RoundedCornerShape(14.dp)) { Text(if (fav) "已收藏" else "收藏", color = Pink) }
+                        val downloadedFile = DownloadManager.fileFor(context, dest.id)
                         OutlinedButton(onClick = {
-                            toast = when (DownloadManager.enqueue(context, albumModel)) {
-                                "done" -> "已下载，去下载页打开"
-                                "running" -> "下载中，去下载页看进度"
-                                else -> "已加入下载，去下载页看进度"
+                            if (downloadedFile != null) {
+                                router.push(PdfDest(downloadedFile.absolutePath))
+                            } else {
+                                toast = when (DownloadManager.enqueue(context, albumModel)) {
+                                    "done" -> "已下载，去下载页打开"
+                                    "running" -> "下载中，去下载页看进度"
+                                    else -> "已加入下载，去下载页看进度"
+                                }
                             }
                         }, modifier = Modifier.weight(1f),
                             shape = RoundedCornerShape(14.dp)) {
-                            Text("下载全本", color = Pink)
+                            Text(if (downloadedFile != null) "打开已下载" else "下载全本",
+                                color = Pink)
                         }
                     }
                     toast?.let { Text(it, color = Pink, fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp)) }
