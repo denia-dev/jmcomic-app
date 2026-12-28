@@ -320,7 +320,7 @@ final class JMClient {
     private func fetchVersion(host: String) async -> String? {
         var comps = URLComponents(string: "https://\(host)/setting")!
         comps.queryItems = [URLQueryItem(name: "app_img_shunt", value: "1"),
-                            URLQueryItem(name: "lang", value: "TW")]
+                            URLQueryItem(name: "lang", value: "CN")]
         guard let url = comps.url else { return nil }
         var req = URLRequest(url: url)
         req.timeoutInterval = 8
@@ -422,7 +422,7 @@ final class JMClient {
         let token = JMCrypto.md5Hex(ts + seed)
         var comps = URLComponents(string: "https://\(host)/\(path)")!
         var items = params.map { URLQueryItem(name: $0.key, value: $0.value) }
-        items.append(URLQueryItem(name: "lang", value: "TW"))
+        items.append(URLQueryItem(name: "lang", value: "CN"))
         comps.queryItems = items
         var req = URLRequest(url: comps.url!)
         req.timeoutInterval = 12

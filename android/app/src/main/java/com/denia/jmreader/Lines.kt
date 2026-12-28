@@ -65,7 +65,7 @@ object Lines {
             val lines = (0 until arr.length()).mapNotNull { i ->
                 val o = arr.optJSONObject(i) ?: return@mapNotNull null
                 val h = o.optString("host")
-                if (h.isEmpty()) null else Line(h, o.optString("name", h))
+                if (!isValidHost(h)) null else Line(h, o.optString("name", h))
             }
             if (lines.isNotEmpty()) {
                 // Merge-only: a persisted pool from an older build must
@@ -76,7 +76,7 @@ object Lines {
         } catch (e: Exception) {}
         try {
             val arr = JSONArray(p.getString("imgPool", "[]") ?: "[]")
-            val hosts = (0 until arr.length()).map { arr.optString(it) }.filter { it.isNotEmpty() }
+            val hosts = (0 until arr.length()).map { arr.optString(it) }.filter { isValidHost(it) }
             if (hosts.isNotEmpty()) {
                 // Merge-only, new built-in hosts first: a persisted pool
                 // from an older build must pick up newly synced hosts
@@ -88,6 +88,37 @@ object Lines {
         apiManual = p.getString("apiManual", "") ?: ""
         imgManual = p.getString("imgManual", "") ?: ""
         lastRefresh = p.getLong("lastRefresh", 0L)
+    }
+
+    /** A plausible public host name: dot-separated labels of letters,
+     *  digits and inner hyphens, alphabetic final label. Anything else
+     *  (URLs, paths, IPs, whitespace, control characters) is rejected so
+     *  a malformed remote list can never enter the pools. */
+    fun isValidHost(host: String): Boolean {
+        if (host.length !in 4..253 || host != host.lowercase()) return false
+        val labels = host.split('.')
+        if (labels.size < 2) return false
+        if (labels.any { it.isEmpty() || it.length > 63 ||
+                it.first() == '-' || it.last() == '-' ||
+                it.any { c -> !(c in 'a'..'z' || c in '0'..'9' || c == '-') } }) return false
+        val tld = labels.last()
+        return tld.length >= 2 && tld.all { it in 'a'..'z' }
+    }
+
+    /** Validate a remote host list as a whole: every entry must be a
+     *  string host name and the list must stay within a sane size.
+     *  Returns the cleaned list, or null when the shape is wrong. */
+    private fun validHostList(arr: JSONArray?, cap: Int): List<String>? {
+        if (arr == null) return emptyList()
+        if (arr.length() > cap) return null
+        val out = mutableListOf<String>()
+        for (i in 0 until arr.length()) {
+            val v = arr.opt(i) as? String ?: return null
+            val host = v.trim().lowercase()
+            if (!isValidHost(host)) return null
+            if (host !in out) out.add(host)
+        }
+        return out
     }
 
     private fun persist() {
@@ -219,6 +250,8 @@ object Lines {
             try {
                 val text = String(JmApi.fetchBytes(url), Charsets.UTF_8)
                 val lines = JmApi.decryptDomainFile(text)
+                    ?.filter { isValidHost(it.first) }
+                    ?.map { it.first to it.second.filter { c -> !c.isISOControl() }.take(32) }
                 if (!lines.isNullOrEmpty()) {
                     val freshMap = lines.associate { it.first to Line(it.first, it.second) }
                     // 保留当前池中仍有效的线路顺序（不冲掉测速结果），新增线路追加到尾部
@@ -235,11 +268,23 @@ object Lines {
         var fallbackOk = false
         try {
             val obj = JSONObject(String(JmApi.fetchBytes(FALLBACK_LIST_URL), Charsets.UTF_8))
-            fallbackOk = true
-            val apiArr = obj.optJSONArray("api") ?: obj.optJSONArray("api_hosts")
-            if (apiArr != null) {
-                val extra = (0 until apiArr.length()).map { apiArr.optString(it) }
-                    .filter { it.isNotEmpty() && apiPool.none { l -> l.host == it } }
+            // Validate the whole payload before touching the pools: a
+            // malformed list keeps the cached pools exactly as they are.
+            fun hostField(primary: String, legacy: String, cap: Int): List<String>? {
+                val name = when {
+                    obj.has(primary) && !obj.isNull(primary) -> primary
+                    obj.has(legacy) && !obj.isNull(legacy) -> legacy
+                    else -> return emptyList()
+                }
+                // Present but not an array: malformed, reject the payload.
+                val arr = obj.optJSONArray(name) ?: return null
+                return validHostList(arr, cap)
+            }
+            val apiHosts = hostField("api", "api_hosts", 64)
+            val imgHosts = hostField("img", "img_hosts", 128)
+            if (apiHosts != null && imgHosts != null) {
+                fallbackOk = true
+                val extra = apiHosts.filter { h -> apiPool.none { it.host == h } }
                 if (extra.isNotEmpty()) {
                     // Official file already replaced the pool: extras are
                     // retired lines, keep them at the tail. Without it the
@@ -248,13 +293,9 @@ object Lines {
                               else extra.map { Line(it, it) } + apiPool
                     changed = true
                 }
-            }
-            val imgArr = obj.optJSONArray("img") ?: obj.optJSONArray("img_hosts")
-            if (imgArr != null) {
-                val extra = (0 until imgArr.length()).map { imgArr.optString(it) }
-                    .filter { it.isNotEmpty() && !imgPool.contains(it) }
+                val extraImg = imgHosts.filter { !imgPool.contains(it) }
                 // 新域名追加到尾部，不冲掉已测速/已提权的可用线路
-                if (extra.isNotEmpty()) { imgPool = imgPool + extra; changed = true }
+                if (extraImg.isNotEmpty()) { imgPool = imgPool + extraImg; changed = true }
             }
         } catch (e: Exception) {}
         // Only a successful refresh starts the 6h throttle; a failed one

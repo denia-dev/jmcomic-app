@@ -11,6 +11,10 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -110,13 +114,26 @@ private sealed interface RecentRead {
 }
 
 @OptIn(ExperimentalFoundationApi::class)
+object ShelfUiState {
+    var segment = 0       // 0 全部 / 1 下载 / 2 导入
+    var typeFilter = 0    // 0 全部 / 1 漫画 / 2 小说
+    var categoryFilter: String? = null
+}
+
 @Composable
 fun BookshelfScreen(router: Router) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var segment by remember { mutableIntStateOf(0) }       // 0 全部 / 1 下载 / 2 导入
-    var typeFilter by remember { mutableIntStateOf(0) }    // 0 全部 / 1 漫画 / 2 小说
-    var categoryFilter by remember { mutableStateOf<String?>(null) }
+    // Hoisted so returning from a detail/reader page keeps the shelf tab
+    // and filters (the tab pager is swapped out while the stack is deep).
+    var segment by remember { mutableIntStateOf(ShelfUiState.segment) }
+    var typeFilter by remember { mutableIntStateOf(ShelfUiState.typeFilter) }
+    var categoryFilter by remember { mutableStateOf(ShelfUiState.categoryFilter) }
+    LaunchedEffect(segment, typeFilter, categoryFilter) {
+        ShelfUiState.segment = segment
+        ShelfUiState.typeFilter = typeFilter
+        ShelfUiState.categoryFilter = categoryFilter
+    }
     var importing by remember { mutableStateOf(false) }
     var note by remember { mutableStateOf<String?>(null) }
     var deleteDl by remember { mutableStateOf<File?>(null) }
@@ -285,17 +302,16 @@ fun BookshelfScreen(router: Router) {
                             LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                 items(railEntries, key = { it.key }) { read ->
                                     when (read) {
+                                        // Shelf taps land on the detail page
+                                        // first; reading starts from there.
                                         is RecentRead.Jm -> CoverImage(
                                             read.entry.albumId, Modifier.width(96.dp)
                                                 .clickable {
-                                                    router.push(ReaderDest(
-                                                        read.entry.chapterId, read.entry.title,
-                                                        read.entry.albumId, read.entry.page))
+                                                    router.push(DetailDest(read.entry.albumId))
                                                 })
                                         is RecentRead.Wnacg -> Box(
                                             Modifier.width(96.dp).clickable {
-                                                router.push(WnacgReaderDest(
-                                                    read.entry.comic, read.entry.page))
+                                                router.push(WnacgDetailDest(read.entry.comic))
                                             }) {
                                             WnacgCover(read.entry.cover, Modifier.fillMaxWidth())
                                             WnacgBadge(Modifier.align(Alignment.TopStart)
@@ -570,18 +586,68 @@ fun LocalReaderHost(dest: Dest, router: Router) {
 private fun LocalComicReaderScreen(book: LocalBook, router: Router) {
     val start = LocalBooks.progressOf(book.id).coerceIn(0, maxOf(0, book.pageFiles.size - 1))
     val listState = rememberLazyListState(initialFirstVisibleItemIndex = start)
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    var chromeVisible by remember(book.id) { mutableStateOf(true) }
+    val pageNow = (listState.firstVisibleItemIndex + 1)
+        .coerceIn(1, maxOf(1, book.pageFiles.size))
     LaunchedEffect(book.id) {
         snapshotFlow { listState.firstVisibleItemIndex }.collectLatest {
             LocalBooks.recordProgress(book.id, it)
         }
     }
-    Column(Modifier.fillMaxSize()) {
-        TopBar(title = book.title) { router.pop() }
-        LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
+    Box(Modifier.fillMaxSize().background(androidx.compose.ui.graphics.Color.Black)) {
+        LazyColumn(
+            state = listState,
+            modifier = Modifier.fillMaxSize().pointerInput(book.id) {
+                detectTapGestures { offset ->
+                    val inCenter = offset.x in size.width * 0.3f..size.width * 0.7f &&
+                        offset.y in size.height / 3f..size.height * 2f / 3f
+                    if (inCenter && !listState.isScrollInProgress) {
+                        chromeVisible = !chromeVisible
+                    }
+                }
+            }
+        ) {
             items(book.pageFiles, key = { it }) { name ->
                 AsyncImage(model = File(LocalBooks.dirOf(book), name), contentDescription = null,
                     contentScale = ContentScale.FillWidth, modifier = Modifier.fillMaxWidth())
             }
+        }
+        AnimatedVisibility(
+            visible = chromeVisible,
+            enter = androidx.compose.animation.fadeIn() +
+                androidx.compose.animation.slideInVertically { -it },
+            exit = androidx.compose.animation.fadeOut() +
+                androidx.compose.animation.slideOutVertically { -it },
+            modifier = Modifier.align(androidx.compose.ui.Alignment.TopCenter)
+                .windowInsetsPadding(WindowInsets.statusBars)
+        ) {
+            ReaderTopBar(
+                title = book.title,
+                pageText = "$pageNow / ${book.pageFiles.size}",
+                onBack = { router.pop() },
+            ) { ReaderBrightnessButton() }
+        }
+        AnimatedVisibility(
+            visible = chromeVisible,
+            enter = androidx.compose.animation.fadeIn() +
+                androidx.compose.animation.slideInVertically { it },
+            exit = androidx.compose.animation.fadeOut() +
+                androidx.compose.animation.slideOutVertically { it },
+            modifier = Modifier.align(androidx.compose.ui.Alignment.BottomCenter)
+                .windowInsetsPadding(WindowInsets.navigationBars)
+        ) {
+            ReaderBottomBar(
+                pageNow = pageNow,
+                totalPages = book.pageFiles.size,
+                onSeek = { target ->
+                    if (book.pageFiles.isNotEmpty()) {
+                        scope.launch {
+                            runCatching { listState.scrollToItem(target) }
+                        }
+                    }
+                },
+            )
         }
     }
 }

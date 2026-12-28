@@ -51,6 +51,18 @@ fun ProfileScreen(router: Router, account: AccountStore, library: LibraryStore) 
     var busy by remember { mutableStateOf(false) }
     var msg by remember { mutableStateOf<String?>(null) }
 
+    // Refresh member stats from the server whenever the profile page is
+    // entered logged in; a response without stat fields (or a failed
+    // request) silently keeps the cached values.
+    LaunchedEffect(loggedIn) {
+        if (loggedIn && account.userId.isNotEmpty()) {
+            try {
+                val profile = JmApi.userProfile(account.userId)
+                if (account.applyProfileStats(profile)) stats = account.stats
+            } catch (e: Exception) { /* keep cached stats */ }
+        }
+    }
+
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())
         .padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 20.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -142,7 +154,7 @@ fun ProfileScreen(router: Router, account: AccountStore, library: LibraryStore) 
                     }
                 }
             }
-            CheckinCard(account)
+            CheckinCard(account, onStatsChanged = { stats = account.stats })
         }
 
         ReadingStatsCard()
@@ -182,7 +194,7 @@ fun ReadingStatsCard() {
 }
 
 @Composable
-fun CheckinCard(account: AccountStore) {
+fun CheckinCard(account: AccountStore, onStatsChanged: () -> Unit = {}) {
     val scope = rememberCoroutineScope()
     var data by remember { mutableStateOf<JSONObject?>(null) }
     var note by remember { mutableStateOf<String?>(null) }
@@ -219,6 +231,7 @@ fun CheckinCard(account: AccountStore) {
             try {
                 val r = JmApi.dailyCheck(account.userId, dailyId)
                 val m = r.optString("msg")
+                if (account.addCheckinReward(m)) onStatsChanged()
                 note = if (m.isEmpty()) "今日已自动签到" else "今日已自动签到：$m"
                 reload()
             } catch (e: Exception) { /* manual button remains available */ }
@@ -318,6 +331,7 @@ fun CheckinCard(account: AccountStore) {
                         scope.launch {
                             try {
                                 val r = JmApi.dailyCheck(account.userId, dailyId)
+                                if (account.addCheckinReward(r.optString("msg"))) onStatsChanged()
                                 note = r.optString("msg").ifEmpty { "签到成功" }
                                 reload()
                             } catch (e: Exception) { note = e.message }

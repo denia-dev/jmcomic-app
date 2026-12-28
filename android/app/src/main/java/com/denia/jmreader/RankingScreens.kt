@@ -28,7 +28,7 @@ import kotlinx.coroutines.launch
 @Composable
 fun RankingContent(router: Router) {
     val periods = listOf("日榜" to "mv_t", "周榜" to "mv_w", "月榜" to "mv_m")
-    var periodIdx by remember { mutableIntStateOf(1) } // 周榜 default, like iOS
+    var periodIdx by remember { mutableIntStateOf(HomeUiState.rankingPeriod) } // 周榜 default, like iOS
     var items by remember { mutableStateOf<List<JmApi.Album>>(emptyList()) }
     var page by remember { mutableIntStateOf(0) }
     var total by remember { mutableIntStateOf(Int.MAX_VALUE) }
@@ -39,7 +39,7 @@ fun RankingContent(router: Router) {
     val statsInFlight = remember { mutableSetOf<String>() }
     var generation by remember { mutableIntStateOf(0) }
     val scope = rememberCoroutineScope()
-    val listState = rememberLazyListState()
+    val listState = HomeUiState.rankingListState
     val tagRev = BlockTags.revision
 
     fun prefetchStats(fresh: List<JmApi.Album>) {
@@ -132,7 +132,7 @@ fun RankingContent(router: Router) {
     }
 
     Column(Modifier.fillMaxSize()) {
-        OptionChipRow(periods.map { it.first }, periodIdx) { periodIdx = it }
+        OptionChipRow(periods.map { it.first }, periodIdx) { periodIdx = it; HomeUiState.rankingPeriod = it }
         when {
             loading && items.isEmpty() -> LoadingBox()
             loadFailed && items.isEmpty() -> ErrorText("加载失败") { reload() }

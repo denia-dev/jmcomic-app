@@ -205,7 +205,7 @@ object JmApi {
 
     private suspend fun fetchVersion(host: String): String? {
         val req = Request.Builder()
-            .url("https://$host/setting?app_img_shunt=1&lang=TW")
+            .url("https://$host/setting?app_img_shunt=1&lang=CN")
             .header("User-Agent", WEB_UA)
             .header("Accept", "*/*")
             .header("Origin", "https://jmapp3.cc")
@@ -392,7 +392,7 @@ object JmApi {
     ): Any {
         setStage("请求 $path · ${hostLabel(host)}")
         val (token, tokenParam) = tokenPair()
-        val allParams = mapOf("lang" to "TW") + params
+        val allParams = mapOf("lang" to "CN") + params
         val url = StringBuilder("https://$host/$path")
         url.append("?")
         url.append(allParams.entries.joinToString("&") { "${it.key}=${java.net.URLEncoder.encode(it.value, "UTF-8")}" })
@@ -807,6 +807,9 @@ object JmApi {
     suspend fun folderMove(fid: String, aid: String) {
         callForm("favorite_folder", mapOf("type" to "move", "folder_id" to fid, "aid" to aid))
     }
+
+    /** Member profile; stat fields it carries refresh the cached stats. */
+    suspend fun userProfile(userId: String): JSONObject = call("useredit/$userId")
 
     suspend fun daily(userId: String): JSONObject = call("daily", mapOf("user_id" to userId))
     suspend fun dailyCheck(userId: String, dailyId: String): JSONObject =

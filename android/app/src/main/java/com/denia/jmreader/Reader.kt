@@ -287,6 +287,9 @@ fun ReaderScreen(dest: ReaderDest, router: Router) {
     var pageIdx by remember(chapterId) {
         mutableIntStateOf((cur.startPage - 1).coerceAtLeast(0))
     }
+    // Progress-slider jump target (0-based); consumed by whichever content
+    // (pager / list) is currently composed, never awaited by loading code.
+    var seekTarget by remember(chapterId) { mutableStateOf<Int?>(null) }
 
     // Immersive chrome: bars float over the content; hidden = system bars
     // hidden too. Back restores the bars before it pops (fork's pattern).
@@ -555,6 +558,11 @@ fun ReaderScreen(dest: ReaderDest, router: Router) {
                 LaunchedEffect(pagerState.currentPage) {
                     if (pagerState.currentPage != pageIdx) pageIdx = pagerState.currentPage
                 }
+                LaunchedEffect(seekTarget) {
+                    val target = seekTarget ?: return@LaunchedEffect
+                    seekTarget = null
+                    runCatching { pagerState.scrollToPage(target.coerceIn(0, files.size - 1)) }
+                }
                 fun stepPage(delta: Int) {
                     val target = (pagerState.currentPage + delta)
                         .coerceIn(0, maxOf(0, files.size - 1))
@@ -619,38 +627,20 @@ fun ReaderScreen(dest: ReaderDest, router: Router) {
                 }
             }
 
-            // Top chrome (overlay).
+            // Top chrome (overlay): shared translucent bar.
             AnimatedVisibility(
                 visible = chromeVisible,
                 enter = fadeIn() + slideInVertically { -it },
                 exit = fadeOut() + slideOutVertically { -it },
                 modifier = Modifier.align(Alignment.TopCenter)
+                    .windowInsetsPadding(WindowInsets.statusBars)
             ) {
-                Column(
-                    Modifier.fillMaxWidth().background(
-                        Brush.verticalGradient(listOf(Color.Black.copy(alpha = 0.75f), Color.Transparent))
-                    ).windowInsetsPadding(WindowInsets.statusBars)
-                ) {
-                    Row(
-                        Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        TextButton(onClick = { router.pop() }) { Text("‹ 返回", color = Pink, fontSize = 15.sp) }
-                        Column(Modifier.weight(1f)) {
-                            Text(
-                                ch.optString("name").ifEmpty { cur.albumTitle }, fontSize = 14.sp,
-                                fontWeight = FontWeight.Bold, color = Color.White,
-                                maxLines = 1, overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                cur.albumTitle, fontSize = 11.sp, color = Color.White.copy(alpha = 0.65f),
-                                maxLines = 1, overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        Text("$pageNow / ${files.size}", fontSize = 12.sp, color = Color.White.copy(alpha = 0.8f))
-                        ReaderBrightnessButton()
-                    }
-                }
+                ReaderTopBar(
+                    title = cur.albumTitle.ifEmpty { ch.optString("name") },
+                    subtitle = ch.optString("name").takeIf { it != cur.albumTitle } ?: "",
+                    pageText = "$pageNow / ${files.size}",
+                    onBack = { router.pop() },
+                ) { ReaderBrightnessButton() }
             }
 
             // Mode switch: small translucent capsule tucked in the
@@ -661,55 +651,56 @@ fun ReaderScreen(dest: ReaderDest, router: Router) {
                 exit = fadeOut(),
                 modifier = Modifier.align(Alignment.BottomEnd)
                     .windowInsetsPadding(WindowInsets.navigationBars)
-                    .padding(end = 10.dp, bottom = 72.dp)
+                    .padding(end = 14.dp, bottom = 128.dp)
             ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    if (mode == "page") {
-                        Text(
-                            if (rtl) "从右往左" else "从左往右",
-                            color = Pink, fontSize = 10.sp,
-                            modifier = Modifier
-                                .background(Color.Black.copy(alpha = 0.45f), RoundedCornerShape(50))
-                                .border(0.5.dp, Pink.copy(alpha = 0.55f), RoundedCornerShape(50))
-                                .clickable { rtl = !rtl; Settings.updateReaderRtl(rtl) }
-                                .padding(horizontal = 8.dp, vertical = 4.dp)
-                        )
-                    }
-                    Text(
-                        if (mode == "page") "翻页 · 切滚动" else "滚动 · 切翻页",
-                        color = Pink, fontSize = 10.sp,
-                        modifier = Modifier
-                            .background(Color.Black.copy(alpha = 0.45f), RoundedCornerShape(50))
-                            .border(0.5.dp, Pink.copy(alpha = 0.55f), RoundedCornerShape(50))
-                            .clickable {
-                                mode = if (mode == "page") "scroll" else "page"
-                                Settings.updateReaderMode(mode)
-                                if (mode == "page") pageIdx = (scrollPage - 1).coerceIn(0, maxOf(0, files.size - 1))
-                            }
-                            .padding(horizontal = 8.dp, vertical = 4.dp)
-                    )
-                }
+                ReaderModeCapsules(
+                    mode = mode,
+                    onToggleMode = {
+                        mode = if (mode == "page") "scroll" else "page"
+                        Settings.updateReaderMode(mode)
+                        if (mode == "page") {
+                            pageIdx = (scrollPage - 1).coerceIn(0, maxOf(0, files.size - 1))
+                        } else if (files.isNotEmpty()) {
+                            // Land the list on the page the pager was showing;
+                            // independent coroutine, list already composed.
+                            val target = pageIdx.coerceIn(0, files.size - 1)
+                            scope.launch { runCatching { listState.scrollToItem(target) } }
+                        }
+                    },
+                    rtl = rtl,
+                    onToggleRtl = { rtl = !rtl; Settings.updateReaderRtl(rtl) },
+                )
             }
 
-            // Bottom chrome (overlay): chapter stepping + directory entry.
+            // Bottom chrome (overlay): progress slider + chapter stepping.
             AnimatedVisibility(
                 visible = chromeVisible,
                 enter = fadeIn() + slideInVertically { it },
                 exit = fadeOut() + slideOutVertically { it },
                 modifier = Modifier.align(Alignment.BottomCenter)
+                    .windowInsetsPadding(WindowInsets.navigationBars)
             ) {
-                Box(
-                    Modifier.fillMaxWidth().background(
-                        Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.75f)))
-                    ).windowInsetsPadding(WindowInsets.navigationBars)
-                ) {
-                    ChapterNavRow(
-                        curIdx = curIdx,
-                        series = series,
-                        onStep = { delta -> stepChapter(delta) },
-                        onOpenChapters = { showChapters = true }
-                    )
-                }
+                ReaderBottomBar(
+                    pageNow = pageNow,
+                    totalPages = files.size,
+                    onSeek = { target ->
+                        if (files.isNotEmpty()) {
+                            if (mode == "page") seekTarget = target
+                            else scope.launch {
+                                runCatching { listState.scrollToItem(target) }
+                            }
+                        }
+                    },
+                    prevLabel = "‹ 上一话",
+                    onPrev = if (curIdx > 0) ({ stepChapter(-1) }) else null,
+                    centerLabel = if (series.size > 1)
+                        "目录 ${if (curIdx >= 0) "${curIdx + 1}/${series.size}" else "${series.size}话"}"
+                    else null,
+                    onCenter = if (series.size > 1) ({ showChapters = true }) else null,
+                    nextLabel = "下一话 ›",
+                    onNext = if (curIdx >= 0 && curIdx < series.size - 1)
+                        ({ stepChapter(1) }) else null,
+                )
             }
 
             if (showChapters && series.size > 1) {
@@ -774,38 +765,6 @@ fun ReaderScreen(dest: ReaderDest, router: Router) {
                 }
             }
         }
-    }
-}
-
-@Composable
-private fun ChapterNavRow(
-    curIdx: Int,
-    series: List<Pair<String, String>>,
-    onStep: (Int) -> Unit,
-    onOpenChapters: () -> Unit,
-) {
-    Row(
-        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        if (curIdx > 0) {
-            OutlinedButton(onClick = { onStep(-1) }) { Text("上一章", color = Pink) }
-        } else Spacer(Modifier.width(72.dp))
-        if (series.size > 1) {
-            val pos = if (curIdx >= 0) "${curIdx + 1}/${series.size}" else "${series.size}话"
-            OutlinedButton(onClick = onOpenChapters) {
-                Text("目录 $pos", color = Color.White, fontSize = 13.sp)
-            }
-        }
-        if (curIdx >= 0 && curIdx < series.size - 1) {
-            Button(
-                onClick = { onStep(1) },
-                colors = ButtonDefaults.buttonColors(containerColor = Pink)
-            ) {
-                Text("下一章", color = Color.White)
-            }
-        } else Spacer(Modifier.width(72.dp))
     }
 }
 

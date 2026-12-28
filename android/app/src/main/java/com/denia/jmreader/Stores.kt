@@ -139,11 +139,49 @@ class AccountStore(context: Context) {
     }
 
     /** The favorites endpoint reports the live total on every load; fold it
-     *  into the cached stats so the profile strip's count never goes stale
-     *  (exp / level / coin only exist in the login response). */
+     *  into the cached stats so the profile strip's count never goes stale. */
     fun syncFavCount(total: Int) {
         val st = stats ?: return
         if (total > 0 && st.favCount != total) stats = st.copy(favCount = total)
+    }
+
+    /** Merge whatever stat fields a profile response carries into the
+     *  cached stats; fields the response does not carry keep their cached
+     *  values. Values may arrive as numbers or numeric strings. */
+    fun applyProfileStats(data: JSONObject): Boolean {
+        fun num(key: String): Int? = when (val v = data.opt(key)) {
+            is Number -> v.toInt()
+            is String -> v.trim().toIntOrNull()
+            else -> null
+        }
+        val coin = num("coin"); val exp = num("exp")
+        val nextLevelExp = num("nextLevelExp"); val level = num("level")
+        val favCount = num("album_favorites"); val favMax = num("album_favorites_max")
+        if (listOf(coin, exp, nextLevelExp, level, favCount, favMax).all { it == null }) return false
+        val st = stats ?: Stats(0, 0, 0, 0, 0, 0)
+        val merged = Stats(
+            coin = coin ?: st.coin,
+            exp = exp ?: st.exp,
+            nextLevelExp = nextLevelExp ?: st.nextLevelExp,
+            level = level ?: st.level,
+            favCount = favCount ?: st.favCount,
+            favMax = favMax ?: st.favMax,
+        )
+        if (merged == st && stats != null) return false
+        stats = merged
+        return true
+    }
+
+    /** Fold a check-in reward ("Jcoin:10 EXP:10") into the cached stats. */
+    fun addCheckinReward(msg: String): Boolean {
+        val st = stats ?: return false
+        val coin = Regex("""Jcoin\s*:\s*(\d+)""", RegexOption.IGNORE_CASE)
+            .find(msg)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+        val exp = Regex("""EXP\s*:\s*(\d+)""", RegexOption.IGNORE_CASE)
+            .find(msg)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+        if (coin == 0 && exp == 0) return false
+        stats = st.copy(coin = st.coin + coin, exp = st.exp + exp)
+        return true
     }
 
     fun logout() {

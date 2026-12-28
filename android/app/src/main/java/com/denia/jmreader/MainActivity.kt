@@ -142,9 +142,8 @@ fun JmApp(externalPdf: android.net.Uri? = null, onExternalPdfDone: () -> Unit = 
                 if (top == null) {
                     HorizontalPager(state = pagerState) { page ->
                         when (page) {
-                            0 -> HomeScreen(router,
-                                goProfile = { scope.launch { pagerState.animateScrollToPage(2) } },
-                                goSearch = { scope.launch { pagerState.animateScrollToPage(3) } })
+                            0 -> HomeScreen(router, account,
+                                goProfile = { scope.launch { pagerState.animateScrollToPage(2) } })
                             1 -> BookshelfScreen(router)
                             2 -> ProfileScreen(router, account, library)
                             else -> SearchScreen(router, history)

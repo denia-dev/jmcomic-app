@@ -252,26 +252,53 @@ final class WnacgClient {
     func pageURLs(aid: String) async throws -> [URL] {
         let html = try await fetch("\(base)/photos-item-aid-\(aid).html",
                                    referer: "\(base)/photos-slide-aid-\(aid).html")
-        let keys = await currentKeys()
-        do {
-            return try Self.parsePageURLs(html, keys: keys)
-        } catch {
-            if keys != Self.builtinKeys,
-               let urls = try? Self.parsePageURLs(html, keys: Self.builtinKeys) {
-                return urls
-            }
-            if let fresh = await fetchKeys(), fresh != keys {
-                return try Self.parsePageURLs(html, keys: fresh)
-            }
-            throw error
+        // Try generations newest-first: fresh candidate, stored,
+        // built-in. Only a set that decodes this payload is persisted,
+        // so a shape-valid but wrong remote value cannot overwrite the
+        // last verified generation.
+        var generations: [[String]] = []
+        func addGeneration(_ keys: [String]?) {
+            if let keys, !generations.contains(keys) { generations.append(keys) }
         }
+        addGeneration(await currentKeys())
+        addGeneration(storedKeys())
+        addGeneration(Self.builtinKeys)
+        var lastError: Error?
+        for keys in generations {
+            do {
+                let urls = try Self.parsePageURLs(html, keys: keys)
+                promoteKeys(keys)
+                return urls
+            } catch { lastError = error }
+        }
+        if let fresh = await fetchKeys(), !generations.contains(fresh) {
+            let urls = try Self.parsePageURLs(html, keys: fresh)
+            promoteKeys(fresh)
+            return urls
+        }
+        throw lastError ?? WnacgError.parseFailed
     }
 
+    /// Plausible shape for a remote key value: bounded length, no
+    /// whitespace or control characters. The character set is
+    /// deliberately permissive so a future rotation is not rejected
+    /// for using new symbols; correctness is proven by actually
+    /// decoding a payload, not by shape alone.
     private static func validKeys(_ value: Any?) -> [String]? {
         guard let arr = value as? [String], arr.count == 3,
-              arr.allSatisfy({ (3...64).contains($0.count) && !$0.contains(where: { $0.isWhitespace || $0 == "/" }) })
+              arr.allSatisfy({ key in
+                  (1...128).contains(key.count) && !key.unicodeScalars.contains(where: {
+                      CharacterSet.whitespacesAndNewlines.contains($0) ||
+                      CharacterSet.controlCharacters.contains($0)
+                  })
+              })
         else { return nil }
         return arr
+    }
+
+    private func promoteKeys(_ keys: [String]) {
+        cachedKeys = keys
+        UserDefaults.standard.set(keys, forKey: "wn.pageKeys")
     }
 
     private func storedKeys() -> [String] {
@@ -290,7 +317,10 @@ final class WnacgClient {
         return await fetchKeys() ?? storedKeys()
     }
 
+    /// Fetch a candidate key set. Candidates are not persisted here;
+    /// promotion happens in promoteKeys after a payload decodes.
     private func fetchKeys() async -> [String]? {
+        keysFetchedAt = Date()
         let stamp = Int(Date().timeIntervalSince1970 / 60)
         guard let url = URL(string:
             "https://my-modules.peimingliang8.workers.dev/jm/domains.json?t=\(stamp)")
@@ -303,9 +333,6 @@ final class WnacgClient {
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let keys = Self.validKeys(obj["w"])
         else { return nil }
-        cachedKeys = keys
-        keysFetchedAt = Date()
-        UserDefaults.standard.set(keys, forKey: "wn.pageKeys")
         return keys
     }
 

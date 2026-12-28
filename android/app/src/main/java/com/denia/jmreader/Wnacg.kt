@@ -5,6 +5,11 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.content.SharedPreferences
 import android.util.Base64
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -42,7 +47,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -156,6 +160,15 @@ class WnacgDetailInfo {
 
 // MARK: local store (favourites + history)
 
+/**
+ * Plausible shape for a remote key value: bounded length, no whitespace
+ * or control characters. The character set is deliberately permissive so
+ * a future rotation is not rejected for using new symbols; correctness is
+ * proven by actually decoding a payload, not by shape alone.
+ */
+internal fun isPlausibleKey(value: String): Boolean =
+    value.length in 1..128 && value.none { it.isWhitespace() || it.isISOControl() }
+
 object WnacgStore {
     private var prefs: SharedPreferences? = null
     // Bumped on every mutation so composed lists re-read the store.
@@ -172,7 +185,7 @@ object WnacgStore {
         val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return null
         if (arr.length() != 3) return null
         return (0 until 3).map { arr.optString(it) }
-            .takeIf { list -> list.all { it.length in 3..64 } }
+            .takeIf { list -> list.all { isPlausibleKey(it) } }
     }
 
     fun pageKeys(): List<String>? = readPageKeys("pageKeys")
@@ -525,9 +538,7 @@ object WnacgClient {
     private fun validKeys(arr: JSONArray?): List<String>? {
         if (arr == null || arr.length() != 3) return null
         val keys = (0 until 3).map { arr.optString(it) }
-        return keys.takeIf { list ->
-            list.all { it.length in 3..64 && it.none { c -> c.isWhitespace() || c == '/' } }
-        }
+        return keys.takeIf { list -> list.all { isPlausibleKey(it) } }
     }
 
     private fun storedKeys(): List<String> =
@@ -1798,7 +1809,6 @@ fun WnacgReaderScreen(dest: WnacgReaderDest, router: Router) {
     var currentPage by remember(comic.aid) { mutableIntStateOf(1) }
     var mode by remember { mutableStateOf(Settings.readerMode) }
     var rtl by remember { mutableStateOf(Settings.readerRtl) }
-    var scrub by remember(comic.aid) { mutableStateOf<Float?>(null) }
     var failedPages by remember(comic.aid) { mutableStateOf<Set<Int>>(emptySet()) }
     var retryNonce by remember(comic.aid) { mutableIntStateOf(0) }
     val listState = rememberLazyListState()
@@ -1821,14 +1831,20 @@ fun WnacgReaderScreen(dest: WnacgReaderDest, router: Router) {
             WnacgStore.record(comic, currentPage)
             ReadingStats.recordChapter("wnacg-${comic.aid}", "wnacg-${comic.aid}")
             ReadingStats.recordPage("wnacg-${comic.aid}", currentPage - 1, urls.size)
-            if (currentPage > 1) {
-                if (mode == "page") pagerState.scrollToPage(currentPage - 1)
-                else listState.scrollToItem(currentPage - 1)
-            }
         } catch (e: CancellationException) { throw e }
         catch (e: Exception) { loadFailed = true }
     }
     LaunchedEffect(comic.aid) { if (urls.isEmpty()) load() }
+    // Resume positioning only once the page list exists and is composed:
+    // scrolling a not-yet-laid-out list suspends indefinitely.
+    LaunchedEffect(urls.isNotEmpty()) {
+        if (urls.isNotEmpty() && currentPage > 1) {
+            runCatching {
+                if (mode == "page") pagerState.scrollToPage(currentPage - 1)
+                else listState.scrollToItem(currentPage - 1)
+            }
+        }
+    }
     LaunchedEffect(comic.aid) {
         while (true) { delay(10_000); ReadingStats.addSeconds(10) }
     }
@@ -1848,8 +1864,10 @@ fun WnacgReaderScreen(dest: WnacgReaderDest, router: Router) {
         if (urls.isEmpty()) return
         val target = page.coerceIn(1, urls.size)
         scope.launch {
-            if (mode == "page") pagerState.animateScrollToPage(target - 1)
-            else listState.scrollToItem(target - 1)
+            runCatching {
+                if (mode == "page") pagerState.animateScrollToPage(target - 1)
+                else listState.scrollToItem(target - 1)
+            }
         }
     }
 
@@ -1926,82 +1944,59 @@ fun WnacgReaderScreen(dest: WnacgReaderDest, router: Router) {
             }
         }
 
-        if (chromeVisible && urls.isNotEmpty()) {
-            Column(
-                Modifier.fillMaxWidth().align(Alignment.TopCenter)
-                    .background(Brush.verticalGradient(
-                        listOf(Color.Black.copy(alpha = 0.75f), Color.Transparent)))
+        if (urls.isNotEmpty()) {
+            AnimatedVisibility(
+                visible = chromeVisible,
+                enter = fadeIn() + slideInVertically { -it },
+                exit = fadeOut() + slideOutVertically { -it },
+                modifier = Modifier.align(Alignment.TopCenter)
                     .windowInsetsPadding(WindowInsets.statusBars)
             ) {
-                Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    TextButton(onClick = { router.pop() }) {
-                        Text("‹ 返回", color = Pink, fontSize = 15.sp)
-                    }
-                    Text(comic.title, fontSize = 14.sp, fontWeight = FontWeight.Bold,
-                        color = Color.White, maxLines = 1,
-                        overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                    Text("$currentPage / ${urls.size}", fontSize = 12.sp,
-                        color = Color.White.copy(alpha = 0.8f))
-                    ReaderBrightnessButton()
-                }
-                Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    TextButton(onClick = {
+                ReaderTopBar(
+                    title = comic.title,
+                    pageText = "$currentPage / ${urls.size}",
+                    onBack = { router.pop() },
+                ) { ReaderBrightnessButton() }
+            }
+            AnimatedVisibility(
+                visible = chromeVisible,
+                enter = fadeIn(),
+                exit = fadeOut(),
+                modifier = Modifier.align(Alignment.BottomEnd)
+                    .windowInsetsPadding(WindowInsets.navigationBars)
+                    .padding(end = 14.dp, bottom = 92.dp)
+            ) {
+                ReaderModeCapsules(
+                    mode = mode,
+                    onToggleMode = {
                         mode = if (mode == "page") "scroll" else "page"
                         Settings.updateReaderMode(mode)
                         scope.launch {
-                            if (mode == "page") pagerState.scrollToPage(currentPage - 1)
-                            else listState.scrollToItem(currentPage - 1)
+                            runCatching {
+                                if (mode == "page") pagerState.scrollToPage(currentPage - 1)
+                                else listState.scrollToItem(currentPage - 1)
+                            }
                         }
-                    }) {
-                        Text(if (mode == "page") "翻页模式 · 切回滚动" else "滚动模式 · 切到翻页",
-                            color = Pink, fontSize = 12.sp)
-                    }
-                    Spacer(Modifier.weight(1f))
-                    if (mode == "page") {
-                        TextButton(onClick = {
-                            rtl = !rtl
-                            Settings.updateReaderRtl(rtl)
-                        }) {
-                            Text(if (rtl) "方向：从右往左" else "方向：从左往右",
-                                color = Pink, fontSize = 12.sp)
-                        }
-                    }
-                }
+                    },
+                    rtl = rtl,
+                    onToggleRtl = {
+                        rtl = !rtl
+                        Settings.updateReaderRtl(rtl)
+                    },
+                )
             }
-
-            // Bottom progress bar: drag to scrub, release to jump.
-            Column(
-                Modifier.fillMaxWidth().align(Alignment.BottomCenter)
-                    .background(Brush.verticalGradient(
-                        listOf(Color.Transparent, Color.Black.copy(alpha = 0.75f))))
+            AnimatedVisibility(
+                visible = chromeVisible,
+                enter = fadeIn() + slideInVertically { it },
+                exit = fadeOut() + slideOutVertically { it },
+                modifier = Modifier.align(Alignment.BottomCenter)
                     .windowInsetsPadding(WindowInsets.navigationBars)
-                    .padding(horizontal = 16.dp, vertical = 8.dp)
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("${(scrub ?: currentPage.toFloat()).toInt()}",
-                        fontSize = 12.sp, color = Color.White)
-                    if (urls.size >= 2) {
-                        Slider(
-                            value = scrub ?: currentPage.toFloat(),
-                            onValueChange = { scrub = it },
-                            onValueChangeFinished = {
-                                val target = (scrub ?: currentPage.toFloat()).toInt()
-                                scrub = null
-                                jumpTo(target)
-                            },
-                            valueRange = 1f..urls.size.toFloat(),
-                            steps = if (urls.size > 2) urls.size - 2 else 0,
-                            colors = SliderDefaults.colors(
-                                thumbColor = Pink, activeTrackColor = Pink),
-                            modifier = Modifier.weight(1f)
-                        )
-                    } else {
-                        Spacer(Modifier.weight(1f))
-                    }
-                    Text("${urls.size}", fontSize = 12.sp, color = Color.White)
-                }
+                ReaderBottomBar(
+                    pageNow = currentPage,
+                    totalPages = urls.size,
+                    onSeek = { jumpTo(it + 1) },
+                )
             }
         }
     }

@@ -68,18 +68,62 @@ final class LineStore {
         static let lastRefresh = "line.lastRefresh.v1"
     }
 
+    /// A plausible public host name: dot-separated labels of letters,
+    /// digits and inner hyphens, alphabetic final label. Anything else
+    /// (URLs, paths, IPs, whitespace, control characters) is rejected so
+    /// a malformed remote list can never enter the pools.
+    static func isValidHost(_ host: String) -> Bool {
+        guard (4...253).contains(host.count), host == host.lowercased() else { return false }
+        let labels = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard labels.count >= 2 else { return false }
+        for label in labels {
+            guard !label.isEmpty, label.count <= 63,
+                  label.first != "-", label.last != "-",
+                  label.allSatisfy({ $0.isASCII && ($0.isLowercase || $0.isNumber || $0 == "-") })
+            else { return false }
+        }
+        let tld = labels[labels.count - 1]
+        return tld.count >= 2 && tld.allSatisfy({ $0.isASCII && $0.isLowercase })
+    }
+
+    /// Validate a remote host list as a whole: every entry must be a
+    /// string host name and the list must stay within a sane size.
+    /// Returns the cleaned list, or nil when the shape is wrong.
+    private static func validHostList(_ value: Any?, cap: Int) -> [String]? {
+        guard let value else { return [] }
+        guard let arr = value as? [Any], arr.count <= cap else { return nil }
+        var out: [String] = []
+        for entry in arr {
+            guard let raw = entry as? String else { return nil }
+            let host = raw.trimmingCharacters(in: .whitespaces).lowercased()
+            guard isValidHost(host) else { return nil }
+            if !out.contains(host) { out.append(host) }
+        }
+        return out
+    }
+
     private init() {
         if let data = d.data(forKey: K.apiPool),
-           let saved = try? JSONDecoder().decode([APILine].self, from: data), !saved.isEmpty {
+           let decoded = try? JSONDecoder().decode([APILine].self, from: data) {
+            let saved = decoded.filter { Self.isValidHost($0.host) }
+            if !saved.isEmpty {
             // Merge-only: pick up newly synced built-in lines.
             let missing = Self.builtinAPI.filter { b in !saved.contains(where: { $0.host == b.host }) }
             apiPool = saved + missing
+            } else {
+                apiPool = Self.builtinAPI
+            }
         } else {
             apiPool = Self.builtinAPI
         }
-        if let saved = d.stringArray(forKey: K.imgPool), !saved.isEmpty {
+        if let rawSaved = d.stringArray(forKey: K.imgPool) {
+            let saved = rawSaved.filter { Self.isValidHost($0) }
+            if !saved.isEmpty {
             let missing = Self.builtinIMG.filter { !saved.contains($0) }
             imgPool = saved + missing
+            } else {
+                imgPool = Self.builtinIMG
+            }
         } else {
             imgPool = Self.builtinIMG
         }
@@ -177,12 +221,14 @@ final class LineStore {
         var fallbackOk = false
         if let url = URL(string: Self.fallbackListURL),
            let (data, _) = try? await session.data(from: url),
-           let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+           let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+           // Validate the whole payload before touching the pools: a
+           // malformed list keeps the cached pools exactly as they are.
+           let apiHosts = Self.validHostList(obj["api"], cap: 64),
+           let imgHosts = Self.validHostList(obj["img"], cap: 128) {
             fallbackOk = true
-            if let arr = obj["api"] as? [String] {
-                extraAPI = arr.map { APILine(host: $0, name: "") }
-            }
-            if let arr = obj["img"] as? [String] { extraIMG = arr }
+            extraAPI = apiHosts.map { APILine(host: $0, name: "") }
+            extraIMG = imgHosts
         }
 
         lock.lock()
@@ -225,13 +271,20 @@ final class LineStore {
               let obj = (try? JSONSerialization.jsonObject(with: plain)) as? [String: Any] else { return nil }
         if let pairs = obj["jm3_Server"] as? [[String]] {
             let lines = pairs.compactMap { p -> APILine? in
-                guard p.count >= 2, !p[0].isEmpty else { return nil }
-                return APILine(host: p[0], name: p[1])
+                guard p.count >= 2, isValidHost(p[0]) else { return nil }
+                let name = String(p[1].unicodeScalars
+                    .filter { !CharacterSet.controlCharacters.contains($0) }
+                    .prefix(32))
+                return APILine(host: p[0], name: name)
             }
             if !lines.isEmpty { return lines }
         }
         if let servers = obj["Server"] as? [String] {
-            return servers.enumerated().map { APILine(host: $0.element, name: "线路\($0.offset + 1)") }
+            let lines = servers.enumerated().compactMap { pair -> APILine? in
+                guard isValidHost(pair.element) else { return nil }
+                return APILine(host: pair.element, name: "线路\(pair.offset + 1)")
+            }
+            if !lines.isEmpty { return lines }
         }
         return nil
     }
@@ -249,7 +302,7 @@ final class LineStore {
     static func measureAPI(host: String) async -> Int? {
         var comps = URLComponents(string: "https://\(host)/setting")!
         comps.queryItems = [URLQueryItem(name: "app_img_shunt", value: "1"),
-                            URLQueryItem(name: "lang", value: "TW")]
+                            URLQueryItem(name: "lang", value: "CN")]
         guard let url = comps.url else { return nil }
         var req = URLRequest(url: url)
         req.timeoutInterval = 10

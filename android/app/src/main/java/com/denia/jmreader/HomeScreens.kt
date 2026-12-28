@@ -8,7 +8,9 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -16,7 +18,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Download
-import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.*
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
@@ -46,14 +47,51 @@ fun AlbumCard(album: JmApi.Album, router: Router, modifier: Modifier = Modifier)
     }
 }
 
+/**
+ * Home state that must survive leaving for a detail/reader page: the root
+ * swaps the whole tab pager out while the router stack is non-empty, so
+ * anything kept in remember{} inside the home tab is destroyed and the
+ * user lands back on the default channel at the top of the list. Channel
+ * choice, category list, grid scroll positions and already-loaded pages
+ * live here instead (process-lifetime, like the router itself).
+ */
+object HomeUiState {
+    /** Selected channel key: "recommend" / "latest" / "random" / "ranking" / category slug. */
+    var channelKey by mutableStateOf("recommend")
+    var categories by mutableStateOf<List<JmApi.Category>>(emptyList())
+    var rankingPeriod by mutableIntStateOf(1)
+    val rankingListState = androidx.compose.foundation.lazy.LazyListState()
+    val recommendScroll = ScrollState(0)
+    var recommendSections by mutableStateOf<List<Pair<String, List<JmApi.Album>>>?>(null)
+    var recommendRandoms by mutableStateOf<List<JmApi.Album>>(emptyList())
+
+    class PagedCache(var items: List<JmApi.Album>, var page: Int, var hasMore: Boolean)
+    private val gridStates = LinkedHashMap<String, LazyGridState>()
+    private val pagedCaches = LinkedHashMap<String, PagedCache>()
+
+    fun gridState(key: String): LazyGridState = gridStates.getOrPut(key) { LazyGridState() }
+    fun pagedCache(key: String): PagedCache? = pagedCaches[key]
+    fun savePaged(key: String, items: List<JmApi.Album>, page: Int, hasMore: Boolean) {
+        if (items.isEmpty()) return
+        pagedCaches[key] = PagedCache(items, page, hasMore)
+        while (pagedCaches.size > 12) {
+            val eldest = pagedCaches.keys.first()
+            pagedCaches.remove(eldest); gridStates.remove(eldest)
+        }
+    }
+}
+
 @Composable
 fun PagedGrid(loader: suspend (Int) -> List<JmApi.Album>, router: Router, key: Any) {
-    var items by remember(key) { mutableStateOf<List<JmApi.Album>>(emptyList()) }
-    var page by remember(key) { mutableIntStateOf(0) }
+    val cacheKey = key.toString()
+    val cached = remember(key) { HomeUiState.pagedCache(cacheKey) }
+    var items by remember(key) { mutableStateOf(cached?.items ?: emptyList()) }
+    var page by remember(key) { mutableIntStateOf(cached?.page ?: 0) }
     var loading by remember(key) { mutableStateOf(false) }
     var error by remember(key) { mutableStateOf<String?>(null) }
-    var hasMore by remember(key) { mutableStateOf(true) }
-    val gridState = rememberLazyGridState()
+    var hasMore by remember(key) { mutableStateOf(cached?.hasMore ?: true) }
+    val gridState = HomeUiState.gridState(cacheKey)
+    LaunchedEffect(items, page, hasMore) { HomeUiState.savePaged(cacheKey, items, page, hasMore) }
 
     suspend fun load(next: Int) {
         loading = true
@@ -91,7 +129,7 @@ fun PagedGrid(loader: suspend (Int) -> List<JmApi.Album>, router: Router, key: A
     val scope = rememberCoroutineScope()
     val tagRev = BlockTags.revision
     val shown = remember(items, tagRev) { BlockTags.visible(items) }
-    LaunchedEffect(key) { load(1) }
+    LaunchedEffect(key) { if (items.isEmpty()) load(1) }
     LaunchedEffect(items) { BlockTags.prefetch(scope, items) }
     LaunchedEffect(shown.size, items.size) {
         // A whole page filtered away: keep paging so the grid can fill.
@@ -125,65 +163,28 @@ fun PagedGrid(loader: suspend (Int) -> List<JmApi.Album>, router: Router, key: A
 private data class Channel(val name: String, val slug: String?) // slug null: 推荐 / latest / random
 
 @Composable
-fun HomeScreen(router: Router, goProfile: () -> Unit, goSearch: () -> Unit = {}) {
-    Column(Modifier.fillMaxSize()) {
-        // Source switch: JM / 紳士 (persisted, mirrors the iOS home tab).
-        Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.Center) {
-            Surface(shape = RoundedCornerShape(50),
-                color = MaterialTheme.colorScheme.surfaceVariant) {
-                Row(Modifier.padding(3.dp)) {
-                    listOf("jm" to "JM", "wnacg" to "紳士").forEach { (value, label) ->
-                        val sel = Settings.homeSource == value
-                        Surface(shape = RoundedCornerShape(50),
-                            color = if (sel) Pink else Color.Transparent,
-                            modifier = Modifier.clickable { Settings.updateHomeSource(value) }) {
-                            Text(label, fontSize = 13.sp,
-                                fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
-                                color = if (sel) Color.White
-                                        else MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(horizontal = 22.dp, vertical = 6.dp))
-                        }
-                    }
-                }
-            }
-        }
-        if (Settings.homeSource != "jm") {
-            WnacgHomeScreen(router)
-        } else {
-            JmHomeContent(router, goProfile, goSearch)
-        }
-    }
-}
-
-@Composable
-fun JmHomeContent(router: Router, goProfile: () -> Unit, goSearch: () -> Unit = {}) {
-    var categories by remember { mutableStateOf<List<JmApi.Category>>(emptyList()) }
-    LaunchedEffect(Unit) { try { categories = JmApi.categories() } catch (e: Exception) {} }
-    val channels = remember(categories) {
-        listOf(Channel("推荐", null), Channel("最新", "latest"), Channel("随机", "random"), Channel("排行榜", "ranking")) +
-            categories.filter { it.slug.isNotEmpty() }.map { Channel(it.name, it.slug) }
-    }
-    var selected by remember { mutableIntStateOf(0) }
+fun HomeScreen(router: Router, account: AccountStore, goProfile: () -> Unit) {
     val running = DownloadManager.tasks.any { it.state == DownloadManager.State.RUNNING }
-
+    val greeting = remember {
+        when (java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)) {
+            in 5..8 -> "早上好"
+            in 9..11 -> "上午好"
+            in 12..17 -> "下午好"
+            else -> "晚上好"
+        }
+    }
     Column(Modifier.fillMaxSize()) {
-        // iOS-style header: avatar | glass search capsule | glass download circle
-        Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+        // Header (same as iOS): avatar + greeting + username, download circle.
+        Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically) {
             Image(painterResource(R.drawable.avatar), contentDescription = null,
-                modifier = Modifier.size(40.dp).clip(CircleShape).clickable { goProfile() })
+                modifier = Modifier.size(44.dp).clip(CircleShape).clickable { goProfile() })
             Spacer(Modifier.width(10.dp))
-            Surface(shape = RoundedCornerShape(50), color = MaterialTheme.colorScheme.surface,
-                border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                modifier = Modifier.weight(1f).clickable { goSearch() }) {
-                Row(Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Default.Search, contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(17.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("搜索", fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
+            Column(Modifier.weight(1f)) {
+                Text(greeting, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                Text(account.username?.let { "@$it" } ?: if (account.isLoggedIn) "已登录" else "未登录",
+                    fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            Spacer(Modifier.width(10.dp))
             Box {
                 Surface(shape = CircleShape, color = MaterialTheme.colorScheme.surface,
                     border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
@@ -199,8 +200,56 @@ fun JmHomeContent(router: Router, goProfile: () -> Unit, goSearch: () -> Unit = 
                 }
             }
         }
-        ScrollableChannelRow(channels.map { it.name }, selected) { selected = it }
-        val ch = channels.getOrNull(selected) ?: channels.first()
+        // Source switch: JM / 紳士 (persisted, mirrors the iOS home tab),
+        // stretched across the full width like iOS.
+        Surface(shape = RoundedCornerShape(50),
+            color = MaterialTheme.colorScheme.surfaceVariant,
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp)) {
+            Row(Modifier.padding(3.dp)) {
+                listOf("jm" to "JM", "wnacg" to "紳士").forEach { (value, label) ->
+                    val sel = Settings.homeSource == value
+                    Surface(shape = RoundedCornerShape(50),
+                        color = if (sel) Pink else Color.Transparent,
+                        modifier = Modifier.weight(1f).clickable { Settings.updateHomeSource(value) }) {
+                        Text(label, fontSize = 13.sp,
+                            fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (sel) Color.White
+                                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 7.dp))
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        if (Settings.homeSource != "jm") {
+            WnacgHomeScreen(router)
+        } else {
+            JmHomeContent(router)
+        }
+    }
+}
+
+@Composable
+fun JmHomeContent(router: Router) {
+    LaunchedEffect(Unit) {
+        if (HomeUiState.categories.isEmpty()) {
+            try { HomeUiState.categories = JmApi.categories() } catch (e: Exception) {}
+        }
+    }
+    val channels = remember(HomeUiState.categories) {
+        listOf(Channel("推荐", null), Channel("最新", "latest"), Channel("随机", "random"), Channel("排行榜", "ranking")) +
+            HomeUiState.categories.filter { it.slug.isNotEmpty() }.map { Channel(it.name, it.slug) }
+    }
+    fun keyOf(ch: Channel) = ch.slug ?: "recommend"
+    val selected = channels.indexOfFirst { keyOf(it) == HomeUiState.channelKey }
+        .let { if (it >= 0) it else 0 }
+
+    Column(Modifier.fillMaxSize()) {
+        ScrollableChannelRow(channels.map { it.name }, selected) {
+            HomeUiState.channelKey = keyOf(channels[it])
+        }
+        val ch = channels[selected]
         when {
             ch.slug == null -> RecommendContent(router)
             ch.slug == "latest" -> PagedGrid(loader = { p -> JmApi.latest(p) }, router = router, key = "latest")
@@ -213,7 +262,7 @@ fun JmHomeContent(router: Router, goProfile: () -> Unit, goSearch: () -> Unit = 
 
 @Composable
 fun ScrollableChannelRow(names: List<String>, selected: Int, onSelect: (Int) -> Unit) {
-    LazyRow(contentPadding = PaddingValues(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    LazyRow(contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         items(names.indices.toList()) { i ->
             val sel = i == selected
             Surface(
@@ -222,9 +271,9 @@ fun ScrollableChannelRow(names: List<String>, selected: Int, onSelect: (Int) -> 
                 border = if (sel) null else androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                 modifier = Modifier.clickable { onSelect(i) }
             ) {
-                Text(names[i], fontSize = 13.sp,
+                Text(names[i], fontSize = 12.sp,
                     color = if (sel) androidx.compose.ui.graphics.Color.White else MaterialTheme.colorScheme.onSurface,
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp))
+                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp))
             }
         }
     }
@@ -234,11 +283,12 @@ fun ScrollableChannelRow(names: List<String>, selected: Int, onSelect: (Int) -> 
 fun RecommendContent(router: Router) {
     val scope = rememberCoroutineScope()
     val tagRev = BlockTags.revision
-    var sections by remember { mutableStateOf<List<Pair<String, List<JmApi.Album>>>?>(null) }
-    var randoms by remember { mutableStateOf<List<JmApi.Album>>(emptyList()) }
+    var sections by remember { mutableStateOf(HomeUiState.recommendSections) }
+    var randoms by remember { mutableStateOf(HomeUiState.recommendRandoms) }
     var error by remember { mutableStateOf<String?>(null) }
     var reload by remember { mutableIntStateOf(0) }
     LaunchedEffect(reload) {
+        if (sections != null && reload == 0) return@LaunchedEffect
         try {
             // Gate each section before publishing it (see
             // BlockTags.gatedVisible); the render-time visible() calls
@@ -246,6 +296,8 @@ fun RecommendContent(router: Router) {
             val raw = JmApi.promote().filter { it.first != "連載更新" }
             sections = raw.map { (title, albums) -> title to BlockTags.gatedVisible(albums) }
             randoms = BlockTags.gatedVisible(JmApi.randomPool())
+            HomeUiState.recommendSections = sections
+            HomeUiState.recommendRandoms = randoms
         } catch (e: CancellationException) { throw e }
         catch (e: Exception) { error = e.message }
     }
@@ -256,7 +308,7 @@ fun RecommendContent(router: Router) {
     when {
         sections == null && error == null -> LoadingBox()
         error != null -> ErrorText(error!!) { error = null; sections = null; reload++ }
-        else -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(top = 10.dp, bottom = 20.dp)) {
+        else -> Column(Modifier.fillMaxSize().verticalScroll(HomeUiState.recommendScroll).padding(top = 10.dp, bottom = 20.dp)) {
             sections?.forEach { (title, albums) ->
                 val shownAlbums = BlockTags.visible(albums)
                 if (shownAlbums.isNotEmpty()) {

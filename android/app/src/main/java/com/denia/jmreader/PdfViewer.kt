@@ -120,8 +120,6 @@ fun PdfViewerScreen(file: File, onBack: () -> Unit) {
     val scope = rememberCoroutineScope()
     var chromeVisible by remember(file) { mutableStateOf(true) }
     var showChapters by remember(file) { mutableStateOf(false) }
-    var sliderValue by remember(file) { mutableFloatStateOf(initialPage.toFloat()) }
-    var sliderDragging by remember(file) { mutableStateOf(false) }
     var mode by remember(file) { mutableStateOf(Settings.downloadedReaderMode) }
     var rtl by remember(file) { mutableStateOf(Settings.downloadedReaderRtl) }
     val pagerState = rememberPagerState(initialPage = initialPage, pageCount = { maxOf(1, pageCount) })
@@ -138,10 +136,15 @@ fun PdfViewerScreen(file: File, onBack: () -> Unit) {
         }
     }
 
-    // Keep the slider glued to the reading position except while the
-    // user is dragging it (iOS: onChange syncs unless sliderEditing).
-    LaunchedEffect(currentPage, sliderDragging) {
-        if (!sliderDragging) sliderValue = currentPage.toFloat()
+    fun seekTo(target: Int) {
+        if (pageCount <= 0) return
+        val page = target.coerceIn(0, pageCount - 1)
+        scope.launch {
+            runCatching {
+                if (mode == "page") pagerState.scrollToPage(page)
+                else listState.scrollToItem(page)
+            }
+        }
     }
 
     // 已下载进度与在线共用一份：翻动后节流 500ms 保存，退出补存；
@@ -253,125 +256,75 @@ fun PdfViewerScreen(file: File, onBack: () -> Unit) {
             }
         }
 
-        // Top chrome (overlay): back / title / page count / controls.
+        // Top chrome (overlay): shared translucent bar.
         AnimatedVisibility(
             visible = chromeVisible,
             enter = fadeIn() + slideInVertically { -it },
             exit = fadeOut() + slideOutVertically { -it },
             modifier = Modifier.align(Alignment.TopCenter)
+                .windowInsetsPadding(WindowInsets.statusBars)
         ) {
-            Column(
-                Modifier.fillMaxWidth().background(
-                    Brush.verticalGradient(
-                        listOf(Color.Black.copy(alpha = 0.75f), Color.Transparent))
-                ).windowInsetsPadding(WindowInsets.statusBars)
-            ) {
-            Row(
-                Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                TextButton(onClick = onBack) {
-                    Text("‹ 返回", color = Pink, fontSize = 15.sp)
-                }
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        pdfDisplayTitle(file), fontSize = 14.sp,
-                        fontWeight = FontWeight.Bold, color = Color.White,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis
-                    )
-                    if (curChapterIdx in chapters.indices) {
-                        Text(
-                            chapters[curChapterIdx].title, fontSize = 11.sp,
-                            color = Color.White.copy(alpha = 0.65f),
-                            maxLines = 1, overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
-                if (pageCount > 0) {
-                    Text(
-                        "${currentPage + 1} / $pageCount", fontSize = 12.sp,
-                        color = Color.White.copy(alpha = 0.8f)
-                    )
-                }
-                ReaderBrightnessButton()
-            }
-            Row(
-                Modifier.fillMaxWidth().padding(horizontal = 10.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                TextButton(onClick = {
+            ReaderTopBar(
+                title = pdfDisplayTitle(file),
+                subtitle = if (curChapterIdx in chapters.indices)
+                    chapters[curChapterIdx].title else "",
+                pageText = if (pageCount > 0) "${currentPage + 1} / $pageCount" else "",
+                onBack = onBack,
+            ) { ReaderBrightnessButton() }
+        }
+
+        // Mode switch capsule in the bottom corner, same as online.
+        AnimatedVisibility(
+            visible = chromeVisible,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier.align(Alignment.BottomEnd)
+                .windowInsetsPadding(WindowInsets.navigationBars)
+                .padding(end = 14.dp, bottom = 128.dp)
+        ) {
+            ReaderModeCapsules(
+                mode = mode,
+                onToggleMode = {
                     val target = currentPage
                     mode = if (mode == "page") "scroll" else "page"
                     Settings.updateDownloadedReaderMode(mode)
                     scope.launch {
-                        if (mode == "page") pagerState.scrollToPage(target)
-                        else listState.scrollToItem(target)
+                        runCatching {
+                            if (mode == "page") pagerState.scrollToPage(target)
+                            else listState.scrollToItem(target)
+                        }
                     }
-                }) {
-                    Text(
-                        if (mode == "page") "翻页模式 · 切回滚动" else "滚动模式 · 切到翻页",
-                        color = Pink, fontSize = 12.sp)
-                }
-                if (chapters.size > 1) {
-                    TextButton(onClick = { showChapters = true }) {
-                        Text("目录", color = Pink, fontSize = 12.sp)
-                    }
-                }
-                Spacer(Modifier.weight(1f))
-                if (mode == "page") {
-                    TextButton(onClick = {
-                        rtl = !rtl
-                        Settings.updateDownloadedReaderRtl(rtl)
-                    }) {
-                        Text(
-                            if (rtl) "方向：从右往左" else "方向：从左往右",
-                            color = Pink, fontSize = 12.sp
-                        )
-                    }
-                }
-            }
-            }
+                },
+                rtl = rtl,
+                onToggleRtl = {
+                    rtl = !rtl
+                    Settings.updateDownloadedReaderRtl(rtl)
+                },
+            )
         }
 
-        // Bottom chrome (overlay): page count + jump slider. The jump
-        // lands on release, like iOS (slider editing end -> go to page).
-        if (pageCount > 1) AnimatedVisibility(
+        // Bottom chrome (overlay): progress slider + chapter stepping.
+        if (pageCount > 0) AnimatedVisibility(
             visible = chromeVisible,
             enter = fadeIn() + slideInVertically { it },
             exit = fadeOut() + slideOutVertically { it },
             modifier = Modifier.align(Alignment.BottomCenter)
+                .windowInsetsPadding(WindowInsets.navigationBars)
         ) {
-            Row(
-                Modifier.fillMaxWidth().background(
-                    Brush.verticalGradient(
-                        listOf(Color.Transparent, Color.Black.copy(alpha = 0.75f)))
-                ).windowInsetsPadding(WindowInsets.navigationBars)
-                    .padding(horizontal = 16.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    "${sliderValue.roundToInt() + 1} / $pageCount",
-                    fontSize = 13.sp, color = Pink
-                )
-                Spacer(Modifier.width(12.dp))
-                Slider(
-                    value = sliderValue,
-                    onValueChange = { sliderDragging = true; sliderValue = it },
-                    onValueChangeFinished = {
-                        sliderDragging = false
-                        val target = sliderValue.roundToInt()
-                            .coerceIn(0, pageCount - 1)
-                        scope.launch {
-                            if (mode == "page") pagerState.animateScrollToPage(target)
-                            else listState.scrollToItem(target)
-                        }
-                    },
-                    valueRange = 0f..(pageCount - 1).toFloat(),
-                    colors = SliderDefaults.colors(
-                        thumbColor = Pink, activeTrackColor = Pink),
-                    modifier = Modifier.weight(1f)
-                )
-            }
+            ReaderBottomBar(
+                pageNow = currentPage + 1,
+                totalPages = pageCount,
+                onSeek = { seekTo(it) },
+                prevLabel = if (chapters.size > 1) "‹ 上一话" else null,
+                onPrev = if (curChapterIdx > 0)
+                    ({ seekTo(chapters[curChapterIdx - 1].startPage) }) else null,
+                centerLabel = if (chapters.size > 1)
+                    "目录 ${curChapterIdx + 1}/${chapters.size}" else null,
+                onCenter = if (chapters.size > 1) ({ showChapters = true }) else null,
+                nextLabel = if (chapters.size > 1) "下一话 ›" else null,
+                onNext = if (curChapterIdx in 0 until chapters.size - 1)
+                    ({ seekTo(chapters[curChapterIdx + 1].startPage) }) else null,
+            )
         }
 
         if (showChapters && chapters.size > 1) {
@@ -389,11 +342,7 @@ fun PdfViewerScreen(file: File, onBack: () -> Unit) {
                 currentIndex = curChapterIdx,
                 onSelect = { idx ->
                     showChapters = false
-                    val target = chapters[idx].startPage.coerceIn(0, maxOf(0, pageCount - 1))
-                    scope.launch {
-                        if (mode == "page") pagerState.scrollToPage(target)
-                        else listState.scrollToItem(target)
-                    }
+                    seekTo(chapters[idx].startPage)
                 },
                 onDismiss = { showChapters = false }
             )
