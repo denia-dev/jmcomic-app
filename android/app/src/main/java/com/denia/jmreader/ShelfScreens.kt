@@ -235,7 +235,7 @@ fun BookshelfScreen(router: Router) {
         }
         // Segmented control: 全部 / 下载 / 导入
         Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             listOf("全部", "下载", "导入").forEachIndexed { i, label ->
                 val sel = segment == i
                 Surface(shape = RoundedCornerShape(50),
@@ -245,9 +245,9 @@ fun BookshelfScreen(router: Router) {
                         segment = i
                         if (i == 1) typeFilter = 0
                     }) {
-                    Text(label, fontSize = 13.sp,
+                    Text(label, fontSize = 12.sp,
                         color = if (sel) Color.White else MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.padding(vertical = 8.dp).fillMaxWidth(),
+                        modifier = Modifier.padding(vertical = 5.dp).fillMaxWidth(),
                         textAlign = androidx.compose.ui.text.style.TextAlign.Center)
                 }
             }
@@ -255,14 +255,14 @@ fun BookshelfScreen(router: Router) {
         // Filter chips
         if (segment == 1) {
             LazyRow(contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 item { FilterChip("全部", categoryFilter == null) { categoryFilter = null } }
                 items(categories) { c -> FilterChip(c, categoryFilter == c) { categoryFilter = c } }
                 if (hasUncategorized) item { FilterChip("未分类", categoryFilter == "") { categoryFilter = "" } }
             }
         } else {
             LazyRow(contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 item { FilterChip("全部", typeFilter == 0) { typeFilter = 0 } }
                 item { FilterChip("漫画", typeFilter == 1) { typeFilter = 1 } }
                 item { FilterChip("小说", typeFilter == 2) { typeFilter = 2 } }
@@ -491,7 +491,7 @@ private fun FilterChip(label: String, selected: Boolean, onClick: () -> Unit) {
         modifier = Modifier.clickable { onClick() }) {
         Text(label, fontSize = 12.sp,
             color = if (selected) Color.White else MaterialTheme.colorScheme.onSurface,
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
+            modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp))
     }
 }
 

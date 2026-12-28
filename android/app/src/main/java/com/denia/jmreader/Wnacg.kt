@@ -996,7 +996,7 @@ fun WnacgHomeScreen(router: Router) {
         // Category chips, horizontally scrollable, pink selected state.
         Row(verticalAlignment = Alignment.CenterVertically) {
         LazyRow(contentPadding = PaddingValues(start = 12.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
             modifier = Modifier.weight(1f)) {
             items(categories.indices.toList()) { i ->
                 val sel = i == WnacgHomeState.selected
@@ -1009,10 +1009,10 @@ fun WnacgHomeScreen(router: Router) {
                         WnacgHomeState.selected = i; WnacgHomeState.startPage = 1
                     },
                 ) {
-                    Text(categories[i].name, fontSize = 13.sp,
+                    Text(categories[i].name, fontSize = 12.sp,
                         fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
                         color = if (sel) Color.White else MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp))
+                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp))
                 }
             }
         }
@@ -1021,12 +1021,12 @@ fun WnacgHomeScreen(router: Router) {
                 WnacgHomeState.startPage = (2..200).random()
                 WnacgHomeState.shuffleSeed++
             }) {
-            Row(Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+            Row(Modifier.padding(horizontal = 11.dp, vertical = 5.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Default.Refresh, contentDescription = "换一批",
                     tint = Pink, modifier = Modifier.size(15.dp))
                 Spacer(Modifier.width(4.dp))
-                Text("换一批", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = Pink)
+                Text("换一批", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = Pink)
             }
         }
         }

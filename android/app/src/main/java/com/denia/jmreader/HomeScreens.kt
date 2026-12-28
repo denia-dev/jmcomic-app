@@ -468,12 +468,12 @@ fun SearchScreen(router: Router, history: HistoryStore) {
                             Spacer(Modifier.weight(1f))
                             TextButton(onClick = { history.clear(); queries = emptyList() }) { Text("清空", fontSize = 12.sp) }
                         }
-                        LazyRow(contentPadding = PaddingValues(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        LazyRow(contentPadding = PaddingValues(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             items(queries) { q ->
                                 Surface(shape = RoundedCornerShape(50), color = MaterialTheme.colorScheme.surface,
                                     border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                                     modifier = Modifier.clickable { query = q; submitted = q; refreshTick++ }) {
-                                    Text(q, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
+                                    Text(q, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp))
                                 }
                             }
                         }
